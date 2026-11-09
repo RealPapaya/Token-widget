@@ -130,7 +130,18 @@ function readAccessToken() {
     token: oauth.accessToken,
     expiresAt: oauth.expiresAt || 0,
     subscriptionType: oauth.subscriptionType || null,
+    rateLimitTier: oauth.rateLimitTier || null,
   };
+}
+
+// Plan / seat info straight from the OAuth credentials, so the label is right
+// even when the usage cache predates a plan change. Never includes the token.
+function readPlan() {
+  try {
+    const cred = readAccessToken();
+    if (!cred.subscriptionType) return null;
+    return { subscriptionType: cred.subscriptionType, rateLimitTier: cred.rateLimitTier };
+  } catch { return null; }
 }
 
 async function fetchUsage() {
@@ -413,6 +424,7 @@ async function runPoll() {
   payload.codex = codex;
   payload.antigravity = ag;
   payload.serviceStatus = serviceStatus;
+  payload.plan = readPlan();
   if (win && !win.isDestroyed()) win.webContents.send('usage', payload);
   updateTrayTooltip(result.ok ? result.data : (lastUsage && lastUsage.data), codex, ag);
 }
@@ -447,7 +459,7 @@ function cachedUsagePayload() {
   // claudeLocal / codex are intentionally omitted: the renderer only updates
   // them when the keys are present, and the pollNow() that immediately follows
   // supplies them from the async worker scan without blocking first paint.
-  return { ...lastUsage, cached: true };
+  return { ...lastUsage, cached: true, plan: readPlan() };
 }
 function showWindowAfterInitialPaint(createdWindow) {
   setTimeout(() => {

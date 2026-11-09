@@ -27,6 +27,21 @@ const BRAND_NAMES = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravit
 function brandName(brand) {
   return BRAND_NAMES[brand] || 'Claude';
 }
+// Plan / seat label from the OAuth credentials. Claude Code itself treats
+// team + default_claude_max_5x as a Team Premium seat (isTeamPremiumSubscriber).
+const PLAN_NAMES = { free: 'Free', pro: 'Pro', max: 'Max', team: 'Team', enterprise: 'Enterprise' };
+function planLabel(plan) {
+  const type = plan && plan.subscriptionType;
+  if (!type) return '';
+  const tier = plan.rateLimitTier || '';
+  const name = PLAN_NAMES[type] || type;
+  if (type === 'team') return `${name} · ${tier === 'default_claude_max_5x' ? 'Premium' : 'Standard'}`;
+  if (type === 'max') {
+    if (tier === 'default_claude_max_20x') return `${name} 20x`;
+    if (tier === 'default_claude_max_5x') return `${name} 5x`;
+  }
+  return name;
+}
 function brandLogoSvg(brand) {
   if (brand === 'codex') return codexLogoSvg();
   if (brand === 'antigravity') return antigravityLogoSvg();
@@ -258,6 +273,7 @@ let manualRefreshPendingGreen = false;
 let manualRefreshSawUsage = false;
 let lastData = null;   // raw Anthropic payload, kept so a settings change can re-normalize
 let lastClaudeLocal = null;
+let lastPlan = null;   // { subscriptionType, rateLimitTier } from local OAuth credentials
 let lastCodex = null;  // latest Codex snapshot from main
 let lastAntigravity = null; // latest Antigravity CLI snapshot from main
 let lastAntigravityLocal = null;
@@ -724,10 +740,11 @@ function fmtSessionTime(iso) {
   });
 }
 
-function appendBrandHeader(box, brand, title) {
+function appendBrandHeader(box, brand, title, meta) {
   const header = document.createElement('div');
   header.className = `brand-header ${brand}`;
-  header.innerHTML = `<span class="brand-dot"></span><span>${escapeHtml(title)}</span>`;
+  header.innerHTML = `<span class="brand-dot"></span><span>${escapeHtml(title)}</span>` +
+    (meta ? `<span class="brand-fold-meta">${escapeHtml(meta)}</span>` : '');
   box.appendChild(header);
 }
 
@@ -1260,7 +1277,8 @@ function renderGauges() {
         div.className = 'gauge-divider';
         box.appendChild(div);
       }
-      appendBrandHeader(box, g.brand, `${brandName(g.brand)} usage limits`);
+      const meta = g.brand === 'claude' ? planLabel(lastPlan) : '';
+      appendBrandHeader(box, g.brand, `${brandName(g.brand)} usage limits`, meta);
     }
     prevBrand = g.brand;
     const row = document.createElement('div');
@@ -1641,6 +1659,7 @@ window.widget.onUsage((payload) => {
   if ('antigravity' in payload) lastAntigravity = payload.antigravity;
   if ('antigravityLocal' in payload) lastAntigravityLocal = payload.antigravityLocal;
   if ('serviceStatus' in payload) lastServiceStatus = payload.serviceStatus;
+  if ('plan' in payload) lastPlan = payload.plan;
   if (payload.ok) {
     lastError = null;
     lastFetchedAt = payload.fetchedAt;

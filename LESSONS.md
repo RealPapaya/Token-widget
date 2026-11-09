@@ -198,3 +198,8 @@ Machine-global lessons go to `C:\Users\morris_hsueh\.agents\institution\lessons.
 - Trap: electron-builder rejects a ranged Electron devDependency such as `^33.0.0` when computing the packaged Electron version.
 - Cost: `npm run dist:win` fails before producing the portable EXE.
 - Rule: Keep `package.json` and `package-lock.json` pinned to the installed Electron version used for packaging.
+
+## release-copy-leaves-extracted-child-running (2026-11-09)
+- Trap: `scripts/copy-release-exe.js` stops only the portable wrapper `usage widget.exe`; the extracted runtime `%TEMP%\<random>\Claude Usage Widget.exe` from the old build keeps running and holds the single-instance lock.
+- Cost: Relaunching via `start-widget.vbs` after `npm run dist:win` silently keeps the OLD build on screen.
+- Rule: After a rebuild, check `Get-CimInstance Win32_Process -Filter "Name='Claude Usage Widget.exe'"` for processes under an old Temp dir; stop them before relaunching.
