@@ -260,7 +260,9 @@ let lastData = null;   // raw Anthropic payload, kept so a settings change can r
 let lastClaudeLocal = null;
 let lastCodex = null;  // latest Codex snapshot from main
 let lastAntigravity = null; // latest Antigravity CLI snapshot from main
+let lastAntigravityLocal = null;
 let lastServiceStatus = null; // Anthropic status page snapshot (only set when the API errored)
+const collapsedUsageBrands = {};
 
 // Build gauge rows for Codex (OpenAI) usage. Same shape as normalize()'s rows,
 // tagged brand:'codex' so they render with the OpenAI logo and a blue bar.
@@ -610,6 +612,10 @@ const CLAUDE_RATES_PER_MTOK = {
   fallback: { input: 2, cacheRead: 0.2, cacheWrite: 2.5, output: 10, label: 'Claude Sonnet 5 估' },
 };
 const CODEX_RATE_PER_MTOK = { input: 1.75, cacheRead: 0.175, output: 14, label: 'Codex gpt-5.3-codex 估' };
+const GEMINI_RATES_PER_MTOK = {
+  pro: { input: 2, cacheRead: 0.2, cacheWrite: 0, output: 12, label: 'Gemini 3.1 Pro 估' },
+  flash: { input: 0.5, cacheRead: 0.05, cacheWrite: 0, output: 3, label: 'Gemini 3 Flash 估' },
+};
 
 function currentUsagePeriod() {
   return USAGE_PERIODS.find((p) => p.key === usagePeriodKey) || USAGE_PERIODS[1];
@@ -654,30 +660,34 @@ function rateForClaudeModel(model) {
   return CLAUDE_RATES_PER_MTOK.fallback;
 }
 
+function rateForModel(model, brand = 'claude') {
+  if (brand === 'codex') return CODEX_RATE_PER_MTOK;
+  const m = String(model || '').toLowerCase();
+  if (brand === 'antigravity') {
+    if (m.includes('opus') || m.includes('sonnet') || m.includes('haiku') || m.includes('claude')) {
+      return rateForClaudeModel(m);
+    }
+    if (m.includes('flash')) return GEMINI_RATES_PER_MTOK.flash;
+    return GEMINI_RATES_PER_MTOK.pro;
+  }
+  return rateForClaudeModel(m);
+}
+
 function rateForClaudeSession(session) {
   return rateForClaudeModel(session && session.model);
 }
 
 function claudeCostAtRate(u, rate) {
   return (((Number(u.inputTokens) || 0) * rate.input) + ((Number(u.cachedInputTokens) || 0) * rate.cacheRead) +
-    ((Number(u.cacheCreationInputTokens) || 0) * rate.cacheWrite) + ((Number(u.outputTokens) || 0) * rate.output)) / 1000000;
+    ((Number(u.cacheCreationInputTokens) || 0) * (rate.cacheWrite || 0)) + ((Number(u.outputTokens) || 0) * rate.output)) / 1000000;
 }
 
 function estimateSessionCost(session, brand) {
   if (typeof session.costUsd === 'number' && Number.isFinite(session.costUsd)) return session.costUsd;
-  const input = Number(session.inputTokens) || 0;
-  const cached = Number(session.cachedInputTokens) || 0;
-  const output = Number(session.outputTokens) || 0;
-  if (brand === 'claude') {
-    // Sessions that mix models (Opus main + Haiku subagents) are priced per model.
-    if (session.modelUsage) {
-      return Object.entries(session.modelUsage).reduce((sum, [m, u]) => sum + claudeCostAtRate(u, rateForClaudeModel(m)), 0);
-    }
-    return claudeCostAtRate(session, rateForClaudeSession(session));
+  if (session.modelUsage) {
+    return Object.entries(session.modelUsage).reduce((sum, [m, u]) => sum + claudeCostAtRate(u, rateForModel(m, brand)), 0);
   }
-  // Codex counts cached tokens inside input_tokens (and reasoning inside output).
-  const fresh = Math.max(0, input - cached);
-  return ((fresh * CODEX_RATE_PER_MTOK.input) + (cached * CODEX_RATE_PER_MTOK.cacheRead) + (output * CODEX_RATE_PER_MTOK.output)) / 1000000;
+  return claudeCostAtRate(session, rateForModel(session && session.model, brand));
 }
 
 function estimateSessionsCost(sessions, brand) {
@@ -686,14 +696,14 @@ function estimateSessionsCost(sessions, brand) {
 
 function costRateLabel(sessions, brand) {
   if (sessions.some((s) => typeof s.costUsd === 'number' && Number.isFinite(s.costUsd))) {
-    return brand === 'codex' ? CODEX_RATE_PER_MTOK.label : 'Claude 依工作階段加總估';
+    return brand === 'codex' ? CODEX_RATE_PER_MTOK.label : `${brandName(brand)} 依工作階段加總估`;
   }
   if (brand === 'codex') return CODEX_RATE_PER_MTOK.label;
   const labels = new Set(sessions.flatMap((s) => (s.modelUsage
-    ? Object.keys(s.modelUsage).map((m) => rateForClaudeModel(m).label)
-    : [rateForClaudeSession(s).label])));
-  if (!labels.size) return CLAUDE_RATES_PER_MTOK.fallback.label;
-  return labels.size === 1 ? [...labels][0] : 'Claude 混合模型估';
+    ? Object.keys(s.modelUsage).map((m) => rateForModel(m, brand).label)
+    : [rateForModel(s && s.model, brand).label])));
+  if (!labels.size) return rateForModel('', brand).label;
+  return labels.size === 1 ? [...labels][0] : `${brandName(brand)} 混合模型估`;
 }
 
 function renderCostSummary(box, sessions, total, brand) {
@@ -719,6 +729,26 @@ function appendBrandHeader(box, brand, title) {
   header.className = `brand-header ${brand}`;
   header.innerHTML = `<span class="brand-dot"></span><span>${escapeHtml(title)}</span>`;
   box.appendChild(header);
+}
+
+function appendCollapsibleBrand(box, brand, title, summaryText, hasData, renderBody) {
+  const isCollapsed = collapsedUsageBrands[brand] !== false;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = `brand-header collapsible ${brand}${isCollapsed ? ' is-collapsed' : ''}`;
+  btn.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+  btn.innerHTML =
+    `<span class="brand-dot"></span><span>${escapeHtml(title)}</span>` +
+    `<span class="brand-fold-meta">${escapeHtml(summaryText || '')}</span>` +
+    `<svg class="brand-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6l3.5 3.5L11.5 6"/></svg>`;
+  btn.addEventListener('click', () => {
+    collapsedUsageBrands[brand] = !isCollapsed;
+    hideTooltip();
+    renderUsageView();
+    requestResize({ force: true });
+  });
+  box.appendChild(btn);
+  if (!isCollapsed) renderBody(box);
 }
 
 function appendAnalysisCategory(box, title) {
@@ -1108,26 +1138,47 @@ function collectUsagePatternHabits(sessions, brand) {
 }
 
 function renderInsightRows(box, habits, brand, emptyText, sessions = []) {
-  appendBrandHeader(box, brand, brand === 'claude' ? 'Claude' : 'Codex');
-  if (sessions.length) renderCostSummary(box, sessions, sessionTotal(sessions, 'totalTokens'), brand);
-  if (!habits.length) {
-    appendEmpty(box, emptyText);
+  const title = brandName(brand);
+  const total = sessionTotal(sessions, 'totalTokens');
+  const hasData = Boolean(habits.length || sessions.length);
+  const summary = hasData ? `${sessions.length} 工作階段 · ${fmtTokens(total)}` : '無紀錄';
+  appendCollapsibleBrand(box, brand, title, summary, hasData, (target) => {
+    if (sessions.length) renderCostSummary(target, sessions, total, brand);
+    if (!habits.length) {
+      appendEmpty(target, emptyText);
+      return;
+    }
+    const list = document.createElement('div');
+    list.className = 'insight-list';
+    for (const h of habits) {
+      const pct = typeof h.pct === 'number' ? Math.max(0, Math.min(100, h.pct)) : null;
+      const row = document.createElement('div');
+      row.className = `insight-row brand-${brand}`;
+      row.innerHTML =
+        `<div class="insight-top"><span class="insight-name">${escapeHtml(h.label)}</span>` +
+        `<span class="insight-pct">${pct == null ? '--' : formatPct(pct)}</span></div>` +
+        `<div class="insight-bar"><div style="width:${pct == null ? 0 : pct}%"></div></div>` +
+        `<div class="insight-meta"><span>${escapeHtml(h.kind || '')}</span><span>${escapeHtml(h.detail || '')}</span></div>`;
+      list.appendChild(row);
+    }
+    target.appendChild(list);
+  });
+}
+
+function renderDailyBrandHabits(box, brand, localData, emptyText) {
+  const daily = localData && localData.daily;
+  if (daily) {
+    const s = sumClaudeDays(daily, currentUsagePeriod(), brand);
+    const hasData = Boolean(s.tokens || s.prompts);
+    const summary = hasData ? `${s.sessions.size} 工作階段 · ${fmtTokens(s.tokens)}` : '無紀錄';
+    appendCollapsibleBrand(box, brand, brandName(brand), summary, hasData, (target) => {
+      if (!renderClaudeHabits(target, daily, brand)) appendEmpty(target, emptyText);
+    });
     return;
   }
-  const list = document.createElement('div');
-  list.className = 'insight-list';
-  for (const h of habits) {
-    const pct = typeof h.pct === 'number' ? Math.max(0, Math.min(100, h.pct)) : null;
-    const row = document.createElement('div');
-    row.className = `insight-row brand-${brand}`;
-    row.innerHTML =
-      `<div class="insight-top"><span class="insight-name">${escapeHtml(h.label)}</span>` +
-      `<span class="insight-pct">${pct == null ? '--' : formatPct(pct)}</span></div>` +
-      `<div class="insight-bar"><div style="width:${pct == null ? 0 : pct}%"></div></div>` +
-      `<div class="insight-meta"><span>${escapeHtml(h.kind || '')}</span><span>${escapeHtml(h.detail || '')}</span></div>`;
-    list.appendChild(row);
-  }
-  box.appendChild(list);
+  const data = localData && localData.sessions;
+  const sessions = filterSessionsByPeriod(data && Array.isArray(data.sessions) ? data.sessions : []);
+  renderInsightRows(box, collectUsagePatternHabits(sessions, brand), brand, emptyText, sessions);
 }
 
 function renderHabitSections(box) {
@@ -1136,29 +1187,15 @@ function renderHabitSections(box) {
     renderTokenCompositionView(box);
     return;
   }
-  const claudeData = lastClaudeLocal && lastClaudeLocal.sessions;
-  const claudeSessions = filterSessionsByPeriod(claudeData && Array.isArray(claudeData.sessions) ? claudeData.sessions : []);
-  const claudeDaily = lastClaudeLocal && lastClaudeLocal.daily;
-  if (claudeDaily) {
-    appendBrandHeader(box, 'claude', 'Claude');
-    if (!renderClaudeHabits(box, claudeDaily)) appendEmpty(box, '這個期間沒有 Claude 使用習慣資料。');
-  } else renderInsightRows(
+  renderDailyBrandHabits(box, 'claude', lastClaudeLocal, '這個期間沒有 Claude 使用習慣資料。');
+  const codexSessions = lastCodex && lastCodex.sessions;
+  renderDailyBrandHabits(
     box,
-    collectUsagePatternHabits(claudeSessions, 'claude'),
-    'claude',
-    '這個期間沒有 Claude 使用習慣資料。',
-    claudeSessions,
-  );
-
-  const codexData = lastCodex && lastCodex.sessions;
-  const codexSessions = filterSessionsByPeriod(codexData && Array.isArray(codexData.sessions) ? codexData.sessions : []);
-  renderInsightRows(
-    box,
-    collectUsagePatternHabits(codexSessions, 'codex'),
     'codex',
+    codexSessions ? { sessions: codexSessions, daily: codexSessions.daily } : null,
     '這個期間沒有 Codex 使用習慣資料。',
-    codexSessions,
   );
+  renderDailyBrandHabits(box, 'antigravity', lastAntigravityLocal, '這個期間沒有 Antigravity 使用習慣資料。');
 }
 function renderUsageView() {
   const box = $('usage-view');
@@ -1602,6 +1639,7 @@ window.widget.onUsage((payload) => {
   if ('claudeLocal' in payload) lastClaudeLocal = payload.claudeLocal;
   if ('codex' in payload) lastCodex = payload.codex;
   if ('antigravity' in payload) lastAntigravity = payload.antigravity;
+  if ('antigravityLocal' in payload) lastAntigravityLocal = payload.antigravityLocal;
   if ('serviceStatus' in payload) lastServiceStatus = payload.serviceStatus;
   if (payload.ok) {
     lastError = null;

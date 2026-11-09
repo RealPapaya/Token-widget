@@ -15,6 +15,26 @@ Machine-global lessons go to `C:\Users\morris_hsueh\.agents\institution\lessons.
 
 ---
 
+## brand-themed-model-and-context-palettes (2026-10-19)
+- Win: Scoping `--model-0` to the brand's primary color (`--codex` blue / `--antigravity` purple) and adjusting one non-clashing secondary slot on `.brand-codex` / `.brand-antigravity` themes both `模型分布` (`.habit-stack` / `.habit-legend`) and `模型成本` (`.insight-row`) without duplicate code. Passing `brand` to `appendHabitContext` with a 5-step monotonic monochrome gradient (`.c0`–`.c4`, 14-17% lightness jump per step) gives each brand its own identity while keeping segments crisp.
+- Benefit: Codex and Antigravity rank-1 models and context bars no longer render in Claude orange, while models remain distinct across all three brands.
+- Rule: For multi-brand analysis views, theme rank-1 items with the brand color while keeping secondary items distinct across brands; use monotonic lightness steps for single-hue segment bars.
+
+## codex-rollout-daily-habits-and-prompt-events (2026-10-19)
+- Trap: Older Codex rollouts log user prompts as `event_msg` (`payload.type === 'user_message'`), whereas newer rollouts (2026-10+) log them as `event_msg` (`payload.type === 'item_completed'` with `item.type === 'UserMessage'`); `response_item` (`role: "user"`) also includes injected `<environment_context>`, `<recommended_plugins>`, and `AGENTS.md` blocks. In addition, `token_count` `total_token_usage` is cumulative (`cached_input_tokens` ⊂ `input_tokens`) but can repeat identical totals or reset mid-file after compaction/resume.
+- Cost: Reading only `user_message` missed 2026-10+ prompts, reading `response_item` (`role: "user"`) counted system injections as prompts, and converting `inputTokens` to disjoint `freshInput` without unifying `estimateSessionCost` / `tokenParts` would double-subtract `cachedInputTokens`.
+- Rule: For Codex rollouts, extract prompts from `event_msg` (`user_message` + `item_completed:UserMessage`), pre-filter out `function_call_output` / `custom_tool_call_output` before `JSON.parse`, skip `token_count` when `total_tokens === prevTotal` and fall back to `last_token_usage` when `total_tokens < prevTotal`, and route all three brands through the same disjoint `[freshInput, cachedRead, cacheWrite, output, reasoning]` `modelUsage` pipeline.
+
+## agy-transcript-summaries-and-turn-work-time (2026-10-19)
+- Trap: Antigravity (`~/.gemini/antigravity-cli` and `~/.gemini/antigravity`) stores `cwd`, `parentId` (`2.17.5`), and `rootId` (`2.17.6`) in `jetbox_summaries_proto.pb` / `agyhub_summaries_proto.pb`, logs `Model Selection` changes inside `USER_INPUT` text (`Gemini 4 Argon` = `Gemini 3.1 Pro`, `Gemini 3.8 Flash` = `Gemini 3 Flash`), omits `input_tokens` on pre-2026-10-15 turns, and does not write `turn_duration` events. Updating `turnEndMs` before flushing on the next `USER_EXPLICIT` prompt counts multi-day idle gaps between prompts as active execution time.
+- Cost: Subagents would appear as separate sessions without `.pb` parent folding, pre-2026-10-15 tool calls were skipped by the `totalTokens <= 0` guard, and `執行時間` showed 74 hours instead of 4.0 hours.
+- Rule: Fold subagent transcripts via `.pb` (`2.17.6` / `2.17.5`) + `invoke_subagent` output, record `day.tools` before the `u.totalTokens <= 0` guard in `claudeDailyHabits`, and flush turn work duration before updating `turnStartMs`/`turnEndMs` on `USER_EXPLICIT` prompts while capping intra-turn step gaps at 15 minutes.
+
+## agy-live-quota-via-keyring-and-quota-summary (2026-10-19)
+- Trap: `~/.antigravity_cockpit/cache` is written by the IDE extension `jlcodes.antigravity-cockpit`, not by the `agy` CLI. `agy` keeps quota in memory only, does not pass `ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_CSRF_TOKEN` to `hooks.json` subprocesses, and `fetchAvailableModels` merges Gemini Pro into the 5-hour Flash pool while omitting `remainingFraction` when 0 (100% used).
+- Cost: CLI-only users saw a 155-day-old IDE cache, and naive `fetchAvailableModels` calls hid exhausted Claude quotas and the Gemini weekly limit.
+- Rule: Read agy's OAuth token read-only from Windows Credential Manager (`gemini:antigravity`) and call `v1internal:retrieveUserQuotaSummary` with `User-Agent: antigravity/<ver> windows/amd64` to get the 4 true buckets (`3p-5h`, `3p-weekly`, `gemini-5h`, `gemini-weekly`), treating omitted `remainingFraction` as `0`.
+
 ## fixed-tooltip-shrinks-near-the-right-edge (2026-10-15)
 - Trap: A `position: fixed` tooltip shrinks to fit the space between its `left` and the viewport's right edge. `transform: translate(-50%/-100%)` moves it afterward but does not give back the width. The clamp in `positionTooltip()` then measures the already-squeezed box.
 - Cost: Tooltips on the right-side header buttons (縮小) wrapped one character per line and showed as a tall, narrow box.

@@ -262,9 +262,10 @@ function unwrapSentinel(buf) {
   return decoded.length ? decoded : buf;
 }
 
-// ---------- Antigravity CLI (agy / cockpit) usage ----------
+// ---------- Antigravity Cockpit (IDE extension) cache ----------
 // The IDE's state.vscdb only carries credit sentinels, not per-model quota, so
-// the usable numbers come from the CLI's cockpit cache. Both files there are
+// the usable numbers come from the Cockpit extension's cache (written only
+// while the IDE runs; the agy CLI never writes here). Both files there are
 // plain JSON, no SQLite or protobuf needed:
 //   quota_history/<hash>.json                 -> per-model % history + resetTime
 //   quota_api_v1_plugin/authorized/<hash>.json -> per-model quotaInfo snapshot
@@ -347,33 +348,208 @@ function modelsFromAuthorized(auth) {
   return out;
 }
 
-const AG_MODEL_ORDER = ['claude-4-5', 'g3-pro', 'g3-flash', 'g3-image'];
+const AG_MODEL_ORDER = [
+  'claude-5h', 'claude-weekly', 'gemini-5h', 'gemini-weekly',
+  'claude', 'gemini-pro', 'gemini-flash', 'gemini-image',
+  'claude-4-5', 'g3-pro', 'g3-flash', 'g3-image',
+];
 
-// Read the CLI's cached quota. Returns { models, updatedAt, email } or null.
+// ---------- agy CLI live quota ----------
+// The cockpit cache above is written by the IDE's Cockpit extension, not by
+// the agy CLI, so it goes stale for CLI-only users. agy keeps quota in
+// memory and its local server needs a CSRF token only its own children get
+// (hooks don't), so the widget asks Google directly with agy's OAuth token:
+//   Windows Credential Manager `gemini:antigravity` -> { token: { access_token, expiry } }
+//   POST daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary
+// Returns the two shared model groups (Gemini Models, Claude & GPT models),
+// each with a 5-hour and a weekly bucket. The token is read-only here and
+// never refreshed: agy refreshes it hourly while it runs. When it has
+// expired the last good snapshot is shown and flagged stale after a day.
+const AG_AGY_SNAPSHOT = path.join(os.homedir(), '.usage-widget', 'agy-quota.json');
+const AGY_KEYRING_TARGET = 'gemini:antigravity';
+const AGY_QUOTA_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary';
+// The endpoint answers 403 to requests that don't identify as Antigravity.
+const AGY_USER_AGENT = 'antigravity/99.0.0 windows/amd64';
+
+const AGY_BUCKET_LABELS = {
+  '3p-5h':         { id: 'claude-5h',     label: 'Claude 5 小時' },
+  '3p-weekly':     { id: 'claude-weekly', label: 'Claude 7 天' },
+  'gemini-5h':     { id: 'gemini-5h',     label: 'Gemini 5 小時' },
+  'gemini-weekly': { id: 'gemini-weekly', label: 'Gemini 7 天' },
+};
+
+function modelsFromAgySnapshot(snap) {
+  if (!snap || !Array.isArray(snap.models)) return [];
+  const out = [];
+  for (const m of snap.models) {
+    if (!m || typeof m.remainingFraction !== 'number') continue;
+    const mapped = AGY_BUCKET_LABELS[m.modelId] || { id: m.modelId, label: m.label || m.modelId };
+    const resetMs = m.resetTime ? Date.parse(m.resetTime) : null;
+    out.push({
+      id: mapped.id,
+      label: mapped.label,
+      ...normalizeWindow(Math.max(0, Math.min(100, (1 - m.remainingFraction) * 100)),
+        Number.isFinite(resetMs) ? resetMs : null),
+    });
+  }
+  return out;
+}
+
+function readAgySnapshot(file = AG_AGY_SNAPSHOT) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+}
+
+// Read agy's access token out of Windows Credential Manager. Node has no
+// CredRead binding and the widget ships without native modules, so a short
+// PowerShell P/Invoke does it; it prints only the access token and expiry.
+const CRED_READ_PS = `
+$ErrorActionPreference='Stop'
+Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices;
+public static class AgyCred {
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+  struct C { public int F; public int T; public string N; public string Cm; public long W;
+    public int Sz; public IntPtr B; public int P; public int Ac; public IntPtr A; public string Al; public string U; }
+  [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  static extern bool CredRead(string t, int ty, int f, out IntPtr c);
+  [DllImport("advapi32.dll")] static extern void CredFree(IntPtr c);
+  public static byte[] Read(string t) {
+    IntPtr p; if (!CredRead(t, 1, 0, out p)) return null;
+    try { var c = (C)Marshal.PtrToStructure(p, typeof(C)); var b = new byte[c.Sz];
+      Marshal.Copy(c.B, b, 0, b.Length); return b; } finally { CredFree(p); }
+  }
+}
+"@
+$b = [AgyCred]::Read('${AGY_KEYRING_TARGET}')
+if (-not $b) { exit 2 }
+$j = [Text.Encoding]::UTF8.GetString($b) | ConvertFrom-Json
+[Console]::Out.Write((@{ accessToken = $j.token.access_token; expiry = $j.token.expiry } | ConvertTo-Json -Compress))
+`;
+
+function readAgyToken() {
+  if (process.platform !== 'win32') return Promise.resolve(null);
+  const { execFile } = require('child_process');
+  const encoded = Buffer.from(CRED_READ_PS, 'utf16le').toString('base64');
+  return new Promise((resolve) => {
+    execFile('powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      { windowsHide: true, timeout: 20000 },
+      (err, stdout) => {
+        if (err) return resolve(null);
+        try {
+          const t = JSON.parse(stdout);
+          const expiresAt = Date.parse(t.expiry);
+          resolve(t.accessToken ? { accessToken: t.accessToken, expiresAt: Number.isFinite(expiresAt) ? expiresAt : 0 } : null);
+        } catch { resolve(null); }
+      });
+  });
+}
+
+function postJson(url, token, body) {
+  const https = require('https');
+  return new Promise((resolve) => {
+    const data = JSON.stringify(body);
+    const req = https.request(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(data),
+        'User-Agent': AGY_USER_AGENT,
+      },
+      timeout: 15000,
+    }, (res) => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { text += c; });
+      res.on('end', () => {
+        let json = null;
+        try { json = JSON.parse(text); } catch {}
+        resolve({ status: res.statusCode, json });
+      });
+    });
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => resolve({ status: 0, json: null }));
+    req.end(data);
+  });
+}
+
+// Cached in memory so PowerShell runs about once per agy token refresh
+// (hourly), not on every poll.
+let agyToken = null;
+const TOKEN_SKEW_MS = 60 * 1000;
+
+// Fetch live agy quota and rewrite the snapshot. Resolves true when a fresh
+// snapshot was written; every failure leaves the previous snapshot in place.
+async function refreshAgyQuota(snapshotFile = AG_AGY_SNAPSHOT) {
+  if (!agyToken || agyToken.expiresAt - TOKEN_SKEW_MS < Date.now()) {
+    agyToken = await readAgyToken();
+  }
+  if (!agyToken || agyToken.expiresAt - TOKEN_SKEW_MS < Date.now()) return false;   // agy not refreshing it
+
+  const res = await postJson(AGY_QUOTA_URL, agyToken.accessToken, {});
+  if (res.status === 401) { agyToken = null; return false; }   // re-read the keyring next poll
+  const groups = res.json && res.json.groups;
+  if (res.status !== 200 || !Array.isArray(groups)) return false;
+
+  const trimmed = [];
+  for (const g of groups) {
+    for (const b of (g && g.buckets) || []) {
+      if (!b || !b.bucketId || !b.resetTime) continue;
+      // Protobuf JSON omits remainingFraction when it equals 0 (100% used).
+      const rem = typeof b.remainingFraction === 'number' ? b.remainingFraction : 0;
+      trimmed.push({ modelId: b.bucketId, label: b.displayName || b.bucketId, remainingFraction: rem, resetTime: b.resetTime });
+    }
+  }
+  if (!trimmed.length) return false;
+
+  const snap = { updatedAt: Date.now(), email: null, models: trimmed };
+  try {
+    fs.mkdirSync(path.dirname(snapshotFile), { recursive: true });
+    const tmp = `${snapshotFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(snap, null, 2));
+    fs.renameSync(tmp, snapshotFile);   // atomic swap: readers never see half a file
+  } catch { return false; }
+  return true;
+}
+
+// Read cached quota from whichever source is newer: the agy live snapshot or
+// the IDE Cockpit cache. Returns { models, updatedAt, email, source } or null.
 // `models` is [{ id, label, pct, resetsAt }] ordered for display.
-function readCliUsage(cacheDir = AG_COCKPIT_CACHE) {
+function readCliUsage(cacheDir = AG_COCKPIT_CACHE, snapshotFile = AG_AGY_SNAPSHOT) {
+  const candidates = [];
+
+  const snap = readAgySnapshot(snapshotFile);
+  const agyModels = modelsFromAgySnapshot(snap);
+  if (agyModels.length) {
+    candidates.push({ models: agyModels, updatedAt: snap.updatedAt || null, email: snap.email || null, source: 'agy' });
+  }
+
   const hist = readNewestJson(path.join(cacheDir, 'quota_history'));
   const auth = readNewestJson(path.join(cacheDir, 'quota_api_v1_plugin', 'authorized'));
   let models = modelsFromHistory(hist);
   if (!models.length) models = modelsFromAuthorized(auth);
-  if (!models.length) return null;
-  models.sort((a, b) => {
+  if (models.length) {
+    candidates.push({
+      models,
+      updatedAt: Math.max((hist && hist.updatedAt) || 0, (auth && auth.updatedAt) || 0) || null,
+      email: (hist && hist.email) || (auth && auth.email) || null,
+      source: 'cockpit',
+    });
+  }
+
+  if (!candidates.length) return null;
+  const best = candidates.reduce((a, b) => ((b.updatedAt || 0) > (a.updatedAt || 0) ? b : a));
+  best.models.sort((a, b) => {
     const ia = AG_MODEL_ORDER.indexOf(a.id), ib = AG_MODEL_ORDER.indexOf(b.id);
     return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
   });
-  const updatedAt = Math.max(
-    (hist && hist.updatedAt) || 0,
-    (auth && auth.updatedAt) || 0
-  ) || null;
-  return {
-    models,
-    updatedAt,
-    email: (hist && hist.email) || (auth && auth.email) || null,
-  };
+  return best;
 }
 
-// True when the CLI has written a quota cache on this machine.
-function hasAntigravityCli(cacheDir = AG_COCKPIT_CACHE) {
+// True when the agy hook or the IDE Cockpit has written a quota cache here.
+function hasAntigravityCli(cacheDir = AG_COCKPIT_CACHE, snapshotFile = AG_AGY_SNAPSHOT) {
+  try { if (fs.statSync(snapshotFile).isFile()) return true; } catch {}
   for (const sub of [['quota_history'], ['quota_api_v1_plugin', 'authorized']]) {
     try {
       if (fs.readdirSync(path.join(cacheDir, ...sub)).some((n) => n.endsWith('.json'))) return true;
@@ -390,7 +566,9 @@ function hasAntigravityState(dbPath = AG_STATE_DB) {
 module.exports = {
   AG_STATE_DB,
   AG_COCKPIT_CACHE,
+  AG_AGY_SNAPSHOT,
   readCliUsage,
+  refreshAgyQuota,
   hasAntigravityCli,
   readSqliteTable,
   decodeProto,

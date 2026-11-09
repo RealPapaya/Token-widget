@@ -69,12 +69,12 @@ function isSpecialCategoryKey(key) {
   const normalized = String(key || '').toLowerCase().replace(/[-\s]+/g, '_');
   return !ONE_TIME.has(normalized) && !/^(?:five_hour|seven_day)(?:_|$)/.test(normalized);
 }
-// Mirrors renderer/gauge-settings.js: Antigravity shows only its Claude and
-// Gemini Pro quotas unless the user picks otherwise in settings.
+// Mirrors renderer/gauge-settings.js: Antigravity shows its Claude and Gemini
+// 5h/weekly (or legacy Pro) quotas unless the user picks otherwise in settings.
 function gaugeVisibleByDefault(key) {
   const m = /^antigravity_(.+)$/.exec(key || '');
   if (!m) return true;
-  return /claude|(?:^|-)pro$/i.test(m[1]);
+  return /claude|(?:^|-)(?:pro|5h|weekly)$/i.test(m[1]);
 }
 function isGaugeVisible(key) {
   const overrides = settings.gaugeVisibility || {};
@@ -352,9 +352,9 @@ function codexGauges(codex) {
   return out;
 }
 
-// Antigravity's CLI writes a quota cache but nothing refreshes it in the
-// background, so a snapshot older than a day is flagged rather than shown as
-// live truth. Purely local: no network call.
+// Antigravity quota comes from a snapshot file (refreshed live via agy's
+// keyring token, or falling back to the IDE Cockpit cache). A snapshot older
+// than a day is flagged rather than shown as live truth.
 const ANTIGRAVITY_STALE_MS = 24 * 60 * 60 * 1000;
 function readAntigravityUsage() {
   let usage;
@@ -386,7 +386,11 @@ function pollNow() {
 }
 
 async function runPoll() {
-  const [result, local] = await Promise.all([fetchUsage(), scanLocalUsage()]);
+  const [result, local] = await Promise.all([
+    fetchUsage(),
+    scanLocalUsage(),
+    settings.showAntigravity ? antigravity.refreshAgyQuota().catch(() => false) : null,
+  ]);
   const codex = await fetchCodexUsage(local);
   const ag = settings.showAntigravity ? readAntigravityUsage() : null;
   // On API failure (other than missing local credentials), check whether
@@ -402,7 +406,10 @@ async function runPoll() {
   maybeNotify(result.ok ? result.data : null, codex, ag);
   const payload = result.ok ? { ...result } : { ...result, stale: lastUsage };
   // Omit claudeLocal when the scan failed so the renderer keeps its last data.
-  if (local) payload.claudeLocal = local.claudeLocal;
+  if (local) {
+    payload.claudeLocal = local.claudeLocal;
+    payload.antigravityLocal = local.antigravityLocal;
+  }
   payload.codex = codex;
   payload.antigravity = ag;
   payload.serviceStatus = serviceStatus;

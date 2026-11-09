@@ -16,12 +16,17 @@ const TOKEN_PARTS = {
     { name: '未快取輸入', desc: '未命中提示快取的輸入' },
     { name: '輸出', desc: '模型產生的輸出（含推理）' },
   ],
+  antigravity: [
+    { name: '快取讀取', desc: '命中提示快取的輸入，單價為一般輸入的 10%' },
+    { name: '未快取輸入', desc: '未命中提示快取的輸入' },
+    { name: '輸出', desc: '模型產生的輸出，單價最高' },
+  ],
 };
 
-// Cost of one [input, cacheRead, cacheWrite, output] split at a Claude model's rate.
-function claudeSplitCost(split, model) {
-  const r = rateForClaudeModel(model);
-  return ((split[0] * r.input) + (split[1] * r.cacheRead) + (split[2] * r.cacheWrite) + (split[3] * r.output)) / 1000000;
+// Cost of one [input, cacheRead, cacheWrite, output] split at a brand model's rate.
+function claudeSplitCost(split, model, brand = 'claude') {
+  const r = rateForModel(model, brand);
+  return ((split[0] * r.input) + (split[1] * r.cacheRead) + (split[2] * (r.cacheWrite || 0)) + (split[3] * r.output)) / 1000000;
 }
 
 function claudePeriodDays(daily) {
@@ -47,7 +52,7 @@ function claudePeriodSessions(daily, meta) {
           shortId: id.slice(0, 8),
           label: m.label || id.slice(0, 8),
           modelUsage: {},
-          inputTokens: 0, cachedInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 0, totalTokens: 0,
+          inputTokens: 0, cachedInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0,
         };
         rows.set(id, row);
       }
@@ -63,6 +68,7 @@ function claudePeriodSessions(daily, meta) {
         row.cachedInputTokens += split[1];
         row.cacheCreationInputTokens += split[2];
         row.outputTokens += split[3];
+        row.reasoningOutputTokens += split[4] || 0;
         row.totalTokens += split[0] + split[1] + split[2] + split[3];
       }
     }
@@ -70,12 +76,12 @@ function claudePeriodSessions(daily, meta) {
   return [...rows.values()].sort((a, b) => b.totalTokens - a.totalTokens);
 }
 
-function claudeDailyBars(daily) {
+function claudeDailyBars(daily, brand = 'claude') {
   return claudePeriodDays(daily).map(({ key, day }) => ({
     key,
     tokens: day.tokens,
     cost: Object.values(day.sessionUsage || {})
-      .reduce((sum, models) => sum + Object.entries(models).reduce((s, [m, split]) => s + claudeSplitCost(split, m), 0), 0),
+      .reduce((sum, models) => sum + Object.entries(models).reduce((s, [m, split]) => s + claudeSplitCost(split, m, brand), 0), 0),
   }));
 }
 
@@ -165,119 +171,128 @@ function appendUsageRows(box, rows, brand, mode) {
 }
 
 function renderUsageBrand(box, brand, sessions, bars) {
-  const title = brand === 'claude' ? 'Claude' : 'Codex';
-  appendBrandHeader(box, brand, title);
-  if (!sessions.length) {
-    appendEmpty(box, `這個期間沒有 ${title} 用量紀錄。`, 'session-empty');
-    return;
-  }
+  const title = brandName(brand);
   const tokens = sessions.reduce((sum, s) => sum + (Number(s.totalTokens) || 0), 0);
   const cost = sessions.reduce((sum, s) => sum + estimateSessionCost(s, brand), 0);
-  const activeDays = bars.filter((b) => b.tokens > 0).length || 1;
-  appendStatTiles(box, [
-    ['總用量', fmtTokens(tokens), 'Token'],
-    ['預估成本', fmtCost(cost), 'API 牌價估算'],
-    ['日均成本', fmtCost(cost / activeDays), `活躍 ${activeDays} 天`],
-  ], brand);
-  appendDailyChart(box, bars, brand);
-  const rows = usageSessionMode === 'project' ? aggregateProjectSessions(sessions, brand) : sessions;
-  appendUsageRows(box, rows, brand, usageSessionMode);
+  const summary = sessions.length ? `${fmtCost(cost)} · ${fmtTokens(tokens)}` : '無紀錄';
+  appendCollapsibleBrand(box, brand, title, summary, sessions.length > 0, (target) => {
+    if (!sessions.length) {
+      appendEmpty(target, `這個期間沒有 ${title} 用量紀錄。`, 'session-empty');
+      return;
+    }
+    const activeDays = bars.filter((b) => b.tokens > 0).length || 1;
+    appendStatTiles(target, [
+      ['總用量', fmtTokens(tokens), 'Token'],
+      ['預估成本', fmtCost(cost), 'API 牌價估算'],
+      ['日均成本', fmtCost(cost / activeDays), `活躍 ${activeDays} 天`],
+    ], brand);
+    appendDailyChart(target, bars, brand);
+    const rows = usageSessionMode === 'project' ? aggregateProjectSessions(sessions, brand) : sessions;
+    appendUsageRows(target, rows, brand, usageSessionMode);
+  });
 }
 
 function renderUsageDistribution(box) {
   appendSessionModeControls(box);
   const claudeMeta = lastClaudeLocal && lastClaudeLocal.sessions && lastClaudeLocal.sessions.sessions;
   const daily = lastClaudeLocal && lastClaudeLocal.daily;
-  if (daily) renderUsageBrand(box, 'claude', claudePeriodSessions(daily, claudeMeta), claudeDailyBars(daily));
+  if (daily) renderUsageBrand(box, 'claude', claudePeriodSessions(daily, claudeMeta), claudeDailyBars(daily, 'claude'));
   else renderUsageBrand(box, 'claude', filterSessionsByPeriod(claudeMeta || []), []);
   const codexAll = lastCodex && lastCodex.sessions && Array.isArray(lastCodex.sessions.sessions) ? lastCodex.sessions.sessions : [];
-  const codexSessions = filterSessionsByPeriod(codexAll).sort((a, b) => b.totalTokens - a.totalTokens);
-  renderUsageBrand(box, 'codex', codexSessions, codexDailyBars(codexSessions));
+  const codexDaily = lastCodex && lastCodex.sessions && lastCodex.sessions.daily;
+  if (codexDaily) renderUsageBrand(box, 'codex', claudePeriodSessions(codexDaily, codexAll), claudeDailyBars(codexDaily, 'codex'));
+  else {
+    const codexSessions = filterSessionsByPeriod(codexAll).sort((a, b) => b.totalTokens - a.totalTokens);
+    renderUsageBrand(box, 'codex', codexSessions, codexDailyBars(codexSessions));
+  }
+  const agMeta = lastAntigravityLocal && lastAntigravityLocal.sessions && lastAntigravityLocal.sessions.sessions;
+  const agDaily = lastAntigravityLocal && lastAntigravityLocal.daily;
+  if (agDaily) renderUsageBrand(box, 'antigravity', claudePeriodSessions(agDaily, agMeta), claudeDailyBars(agDaily, 'antigravity'));
+  else renderUsageBrand(box, 'antigravity', filterSessionsByPeriod(agMeta || []), []);
 }
 
 // Token / cost split by category. Codex reports cached ⊂ input and
 // reasoning ⊂ output, so its parts are derived accordingly.
 function tokenParts(sessions, brand) {
-  if (brand === 'claude') {
-    const tokens = [0, 0, 0, 0];
-    const cost = [0, 0, 0, 0];
-    const models = {};
-    for (const s of sessions) {
-      for (const [m, u] of Object.entries(s.modelUsage || {})) {
-        const split = [u.inputTokens, u.cachedInputTokens, u.cacheCreationInputTokens, u.outputTokens].map((v) => Number(v) || 0);
-        const r = rateForClaudeModel(m);
-        const parts = [split[1] * r.cacheRead, split[2] * r.cacheWrite, split[0] * r.input, split[3] * r.output].map((v) => v / 1000000);
-        [split[1], split[2], split[0], split[3]].forEach((v, i) => { tokens[i] += v; });
-        parts.forEach((v, i) => { cost[i] += v; });
-        models[m] = (models[m] || 0) + parts.reduce((a, b) => a + b, 0);
-      }
+  const is3Part = brand !== 'claude';
+  const tokens = is3Part ? [0, 0, 0] : [0, 0, 0, 0];
+  const cost = is3Part ? [0, 0, 0] : [0, 0, 0, 0];
+  const models = {};
+  for (const s of sessions) {
+    for (const [m, u] of Object.entries(s.modelUsage || {})) {
+      const split = [u.inputTokens, u.cachedInputTokens, u.cacheCreationInputTokens, u.outputTokens].map((v) => Number(v) || 0);
+      const r = rateForModel(m, brand);
+      const cRead = (split[1] * r.cacheRead) / 1000000;
+      const cWrite = (split[2] * (r.cacheWrite || 0)) / 1000000;
+      const cIn = (split[0] * r.input) / 1000000;
+      const cOut = (split[3] * r.output) / 1000000;
+      const tList = is3Part ? [split[1] + split[2], split[0], split[3]] : [split[1], split[2], split[0], split[3]];
+      const cList = is3Part ? [cRead + cWrite, cIn, cOut] : [cRead, cWrite, cIn, cOut];
+      tList.forEach((v, i) => { tokens[i] += v; });
+      cList.forEach((v, i) => { cost[i] += v; });
+      models[m] = (models[m] || 0) + cRead + cWrite + cIn + cOut;
     }
-    return { tokens, cost, models, reasoning: 0 };
   }
-  const r = CODEX_RATE_PER_MTOK;
-  const input = sessionTotal(sessions, 'inputTokens');
-  const cached = Math.min(input, sessionTotal(sessions, 'cachedInputTokens'));
-  const output = sessionTotal(sessions, 'outputTokens');
-  const tokens = [cached, input - cached, output];
-  const cost = [cached * r.cacheRead, (input - cached) * r.input, output * r.output].map((v) => v / 1000000);
-  return { tokens, cost, models: {}, reasoning: sessionTotal(sessions, 'reasoningOutputTokens') };
+  return { tokens, cost, models, reasoning: sessionTotal(sessions, 'reasoningOutputTokens') };
 }
 
 function appendTokenComposition(box, brand, sessions) {
-  const title = brand === 'claude' ? 'Claude' : 'Codex';
-  appendBrandHeader(box, brand, title);
+  const title = brandName(brand);
   const p = tokenParts(sessions, brand);
   const tokenTotal = p.tokens.reduce((a, b) => a + b, 0);
   const costTotal = p.cost.reduce((a, b) => a + b, 0);
-  if (!tokenTotal) {
-    appendEmpty(box, `這個期間沒有 ${title} 用量紀錄。`);
-    return;
-  }
-  const parts = TOKEN_PARTS[brand];
-  const outIdx = parts.length - 1;
-  const inputTotal = tokenTotal - p.tokens[outIdx];
-  const hitRate = inputTotal > 0 ? (p.tokens[0] / inputTotal) * 100 : 0;
-  appendStatTiles(box, [
-    ['快取命中率', `${Math.round(hitRate)}%`, '佔總輸入'],
-    ['預估成本', fmtCost(costTotal), 'API 牌價估算'],
-    ['輸出', fmtTokens(p.tokens[outIdx]), costTotal ? `佔成本 ${Math.round((p.cost[outIdx] / costTotal) * 100)}%` : ''],
-  ], brand);
-
-  const pct = (v, total) => (total > 0 ? (v / total) * 100 : 0);
-  for (const [label, values, total] of [['Token 組成', p.tokens, tokenTotal], ['成本組成', p.cost, costTotal]]) {
-    appendHabitTitle(box, label, label.startsWith('Token') ? `${fmtTokens(total)} Token` : fmtCost(total));
-    const bar = document.createElement('div');
-    bar.className = `habit-stack brand-${brand}`;
-    bar.innerHTML = values.map((v, i) => `<div class="habit-seg t${i}" style="width:${pct(v, total)}%"></div>`).join('');
-    box.appendChild(bar);
-  }
-  const legend = document.createElement('div');
-  legend.className = `habit-legend token-legend brand-${brand}`;
-  // Codex reasoning share rides on the output row's tooltip.
-  const descOf = (part, i) => (i === outIdx && p.reasoning
-    ? `${part.desc}，推理佔 ${Math.round(pct(p.reasoning, p.tokens[outIdx]))}%` : part.desc);
-  legend.innerHTML = '<div class="head"><i></i><span></span><strong>Token</strong><em>成本</em></div>' +
-    parts.map((part, i) =>
-      `<div data-tooltip="${escapeHtml(descOf(part, i))}"><i class="t${i}"></i><span>${escapeHtml(part.name)}</span>` +
-      `<strong>${pct(p.tokens[i], tokenTotal).toFixed(1)}%</strong><em>${pct(p.cost[i], costTotal).toFixed(0)}%</em></div>`).join('');
-  box.appendChild(legend);
-
-  const models = Object.entries(p.models).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
-  if (models.length > 1) {
-    appendHabitTitle(box, '模型成本');
-    const list = document.createElement('div');
-    list.className = 'insight-list habit-tools';
-    for (const [i, [m, v]] of models.slice(0, 5).entries()) {
-      const row = document.createElement('div');
-      row.className = `insight-row brand-${brand}`;
-      row.innerHTML =
-        `<div class="insight-top"><span class="insight-name">${escapeHtml(formatModelName(m) || '未知模型')}</span>` +
-        `<span class="insight-pct" style="color:var(--model-${i})">${fmtCost(v)}</span></div>` +
-        `<div class="insight-bar"><div style="width:${pct(v, costTotal)}%;background:var(--model-${i})"></div></div>`;
-      list.appendChild(row);
+  const summary = tokenTotal ? `${fmtCost(costTotal)} · ${fmtTokens(tokenTotal)}` : '無紀錄';
+  appendCollapsibleBrand(box, brand, title, summary, tokenTotal > 0, (target) => {
+    if (!tokenTotal) {
+      appendEmpty(target, `這個期間沒有 ${title} 用量紀錄。`);
+      return;
     }
-    box.appendChild(list);
-  }
+    const parts = TOKEN_PARTS[brand];
+    const outIdx = parts.length - 1;
+    const inputTotal = tokenTotal - p.tokens[outIdx];
+    const hitRate = inputTotal > 0 ? (p.tokens[0] / inputTotal) * 100 : 0;
+    appendStatTiles(target, [
+      ['快取命中率', `${Math.round(hitRate)}%`, '佔總輸入'],
+      ['預估成本', fmtCost(costTotal), 'API 牌價估算'],
+      ['輸出', fmtTokens(p.tokens[outIdx]), costTotal ? `佔成本 ${Math.round((p.cost[outIdx] / costTotal) * 100)}%` : ''],
+    ], brand);
+
+    const pct = (v, total) => (total > 0 ? (v / total) * 100 : 0);
+    for (const [label, values, total] of [['Token 組成', p.tokens, tokenTotal], ['成本組成', p.cost, costTotal]]) {
+      appendHabitTitle(target, label, label.startsWith('Token') ? `${fmtTokens(total)} Token` : fmtCost(total));
+      const bar = document.createElement('div');
+      bar.className = `habit-stack brand-${brand}`;
+      bar.innerHTML = values.map((v, i) => `<div class="habit-seg t${i}" style="width:${pct(v, total)}%"></div>`).join('');
+      target.appendChild(bar);
+    }
+    const legend = document.createElement('div');
+    legend.className = `habit-legend token-legend brand-${brand}`;
+    // Codex reasoning share rides on the output row's tooltip.
+    const descOf = (part, i) => (i === outIdx && p.reasoning
+      ? `${part.desc}，推理佔 ${Math.round(pct(p.reasoning, p.tokens[outIdx]))}%` : part.desc);
+    legend.innerHTML = '<div class="head"><i></i><span></span><strong>Token</strong><em>成本</em></div>' +
+      parts.map((part, i) =>
+        `<div data-tooltip="${escapeHtml(descOf(part, i))}"><i class="t${i}"></i><span>${escapeHtml(part.name)}</span>` +
+        `<strong>${pct(p.tokens[i], tokenTotal).toFixed(1)}%</strong><em>${pct(p.cost[i], costTotal).toFixed(0)}%</em></div>`).join('');
+    target.appendChild(legend);
+
+    const models = Object.entries(p.models).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
+    if (models.length > 1) {
+      appendHabitTitle(target, '模型成本');
+      const list = document.createElement('div');
+      list.className = 'insight-list habit-tools';
+      for (const [i, [m, v]] of models.slice(0, 5).entries()) {
+        const row = document.createElement('div');
+        row.className = `insight-row brand-${brand}`;
+        row.innerHTML =
+          `<div class="insight-top"><span class="insight-name">${escapeHtml(formatModelName(m) || '未知模型')}</span>` +
+          `<span class="insight-pct" style="color:var(--model-${i})">${fmtCost(v)}</span></div>` +
+          `<div class="insight-bar"><div style="width:${pct(v, costTotal)}%;background:var(--model-${i})"></div></div>`;
+        list.appendChild(row);
+      }
+      target.appendChild(list);
+    }
+  });
 }
 
 function renderTokenCompositionView(box) {
@@ -285,5 +300,9 @@ function renderTokenCompositionView(box) {
   const daily = lastClaudeLocal && lastClaudeLocal.daily;
   appendTokenComposition(box, 'claude', daily ? claudePeriodSessions(daily, claudeMeta) : filterSessionsByPeriod(claudeMeta || []));
   const codexAll = lastCodex && lastCodex.sessions && Array.isArray(lastCodex.sessions.sessions) ? lastCodex.sessions.sessions : [];
-  appendTokenComposition(box, 'codex', filterSessionsByPeriod(codexAll));
+  const codexDaily = lastCodex && lastCodex.sessions && lastCodex.sessions.daily;
+  appendTokenComposition(box, 'codex', codexDaily ? claudePeriodSessions(codexDaily, codexAll) : filterSessionsByPeriod(codexAll));
+  const agMeta = lastAntigravityLocal && lastAntigravityLocal.sessions && lastAntigravityLocal.sessions.sessions;
+  const agDaily = lastAntigravityLocal && lastAntigravityLocal.daily;
+  appendTokenComposition(box, 'antigravity', agDaily ? claudePeriodSessions(agDaily, agMeta) : filterSessionsByPeriod(agMeta || []));
 }
