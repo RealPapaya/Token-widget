@@ -13,7 +13,7 @@ Windows 桌面小工具（Electron），即時顯示 Claude Code 與 Codex CLI �
 - **語言**: 純 JavaScript（CommonJS），無 TypeScript、無 Babel、無 bundler
 - **樣式**: Vanilla CSS，深色主題，Claude 品牌色 `#D97757`
 - **依賴**: 僅 `electron`（devDependencies），無其他第三方套件
-- **平台**: 僅 Windows（系統匣、VBS 啟動器、`setLoginItemSettings`）
+- **平台**: 僅 Windows（系統匣、`setLoginItemSettings`）
 
 ## 架構
 
@@ -28,7 +28,6 @@ scripts/
   gen-tray-icon.js → 純 Node 產生 32×32 PNG 系統匣圖示（無外部依賴）
 assets/
   tray.png       → 產出的系統匣圖示
-start-widget.vbs → Windows 隱藏啟動器（不顯示終端機視窗）
 ```
 
 ## 資料流
@@ -73,8 +72,11 @@ start-widget.vbs → Windows 隱藏啟動器（不顯示終端機視窗）
 ## 常用指令
 
 ```bash
-# 啟動小工具（背景無黑視窗執行，或直接在本機雙擊 start-widget.vbs）
-wscript start-widget.vbs
+# 日常使用：雙擊根目錄的 usage widget.exe（由 npm run dist:win 產生）
+npm run dist:win
+
+# 開發時從原始碼啟動
+npm start
 
 # 語法檢查（無 lint 工具，用 Node --check）
 node --check main.js

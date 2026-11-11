@@ -47,12 +47,6 @@ npm start
 npm run dist:win
 ```
 
-或直接執行：
-
-```powershell
-.\build-portable.bat
-```
-
 建置完成後，根目錄會產生：
 
 ```text
