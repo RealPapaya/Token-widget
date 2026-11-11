@@ -273,6 +273,7 @@ let manualRefreshPendingGreen = false;
 let manualRefreshSawUsage = false;
 let lastData = null;   // raw Anthropic payload, kept so a settings change can re-normalize
 let lastClaudeLocal = null;
+let lastHistory = null; // { five_hour: [{ pct, endedAt }], seven_day: [...] } from main's usage-history.js
 let lastPlan = null;   // { subscriptionType, rateLimitTier } from local OAuth credentials
 let lastCodex = null;  // latest Codex snapshot from main
 let lastAntigravity = null; // latest Antigravity CLI snapshot from main
@@ -1310,7 +1311,8 @@ function renderGauges() {
       `<div class="bar"><div class="fill ${fillClass}" style="width:${pctWidth(previousPct)}"></div></div>` +
       ((subLeft || subRight)
         ? `<div class="gauge-sub"><span>${subLeft}</span><span>${subRight}</span></div>`
-        : '');
+        : '') +
+      (g.brand === 'claude' ? historyLineHtml(g.key, lastHistory) : '');
     box.appendChild(row);
     animateWidth(row.querySelector('.fill'), previousPct, g.pct);
     animatePctText(row.querySelector('.gauge-pct'), previousPct, g.pct, 1);
@@ -1660,6 +1662,7 @@ window.widget.onUsage((payload) => {
   if ('antigravityLocal' in payload) lastAntigravityLocal = payload.antigravityLocal;
   if ('serviceStatus' in payload) lastServiceStatus = payload.serviceStatus;
   if ('plan' in payload) lastPlan = payload.plan;
+  if (payload.history) lastHistory = payload.history;
   if (payload.ok) {
     lastError = null;
     lastFetchedAt = payload.fetchedAt;

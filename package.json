@@ -21,6 +21,7 @@
       "preload.js",
       "local-usage.js",
       "antigravity.js",
+      "usage-history.js",
       "renderer/**/*",
       "assets/**/*",
       "package.json"

@@ -203,3 +203,8 @@ Machine-global lessons go to `C:\Users\morris_hsueh\.agents\institution\lessons.
 - Trap: `scripts/copy-release-exe.js` stops only the portable wrapper `usage widget.exe`; the extracted runtime `%TEMP%\<random>\Claude Usage Widget.exe` from the old build keeps running and holds the single-instance lock.
 - Cost: Relaunching via `start-widget.vbs` after `npm run dist:win` silently keeps the OLD build on screen.
 - Rule: After a rebuild, check `Get-CimInstance Win32_Process -Filter "Name='Claude Usage Widget.exe'"` for processes under an old Temp dir; stop them before relaunching.
+
+## smoke-test-fresh-userdata-needs-cache (2026-11-11)
+- Trap: `npx electron . --user-data-dir=<scratch> --screenshot` with an empty user-data dir captures only the 「正在讀取用量限制」 loading state — the 5s capture fires before the first API poll returns.
+- Cost: One wasted smoke-test run; the screenshot looked like a broken render.
+- Rule: Copy `%APPDATA%\claude-usage-widget\usage-cache.json` (and `settings.json`) into the scratch user-data dir first so the cached first paint shows real gauges.

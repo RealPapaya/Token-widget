@@ -9,6 +9,7 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 const { Worker } = require('worker_threads');
 const antigravity = require('./antigravity');
+const { createUsageHistory } = require('./usage-history');
 
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
 const CRED_PATH = path.join(os.homedir(), '.claude', '.credentials.json');
@@ -29,6 +30,7 @@ let win = null;
 let tray = null;
 let pollTimer = null;
 let lastUsage = null;          // last successful payload sent to renderer
+let usageHistory = null;      // previous 5h / weekly window peaks (usage-history.js), set once app is ready
 let lastSeverity = {};         // gauge key -> 'normal' | 'warn' | 'crit' (for notifications)
 let suppressResizePersistence = false;
 let suppressMovePersistence = false;
@@ -413,6 +415,7 @@ async function runPoll() {
   if (result.ok) {
     lastUsage = result;
     saveUsageCache(result);
+    if (usageHistory) usageHistory.record(result.data);
   }
   maybeNotify(result.ok ? result.data : null, codex, ag);
   const payload = result.ok ? { ...result } : { ...result, stale: lastUsage };
@@ -425,6 +428,7 @@ async function runPoll() {
   payload.antigravity = ag;
   payload.serviceStatus = serviceStatus;
   payload.plan = readPlan();
+  if (usageHistory) payload.history = usageHistory.get();
   if (win && !win.isDestroyed()) win.webContents.send('usage', payload);
   updateTrayTooltip(result.ok ? result.data : (lastUsage && lastUsage.data), codex, ag);
 }
@@ -459,7 +463,7 @@ function cachedUsagePayload() {
   // claudeLocal / codex are intentionally omitted: the renderer only updates
   // them when the keys are present, and the pollNow() that immediately follows
   // supplies them from the async worker scan without blocking first paint.
-  return { ...lastUsage, cached: true, plan: readPlan() };
+  return { ...lastUsage, cached: true, plan: readPlan(), history: usageHistory ? usageHistory.get() : undefined };
 }
 function showWindowAfterInitialPaint(createdWindow) {
   setTimeout(() => {
@@ -1131,6 +1135,7 @@ if (!gotLock) {
     configureMacApp();
     loadSettings();
     loadUsageCache();
+    usageHistory = createUsageHistory(path.join(app.getPath('userData'), 'usage-history.json'));
     createWindow();
     createTray();
     applyLoginItem();
