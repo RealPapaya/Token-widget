@@ -66,7 +66,7 @@ html, body {
   font-weight: 600;
   line-height: 1.35;
   text-align: center;
-  white-space: normal;
+  white-space: pre-line; /* lets multi-line tooltips (gauge history) break on \n */
   overflow-wrap: anywhere;
   pointer-events: none;
   opacity: 0;
@@ -359,15 +359,6 @@ html, body {
   text-align: right;
   flex-shrink: 0;
 }
-
-.gauge-history {
-  font-size: 11px;
-  color: var(--dim);
-  margin-top: 2px;
-  font-variant-numeric: tabular-nums;
-}
-.history-pct.warn { color: var(--warn); }
-.history-pct.crit { color: var(--crit); }
 
 /* session token breakdown */
 .usage-view { padding: 4px 0 7px; }

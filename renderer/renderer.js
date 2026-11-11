@@ -1311,8 +1311,8 @@ function renderGauges() {
       `<div class="bar"><div class="fill ${fillClass}" style="width:${pctWidth(previousPct)}"></div></div>` +
       ((subLeft || subRight)
         ? `<div class="gauge-sub"><span>${subLeft}</span><span>${subRight}</span></div>`
-        : '') +
-      (g.brand === 'claude' ? historyLineHtml(g.key, lastHistory) : '');
+        : '');
+    if (g.brand === 'claude') setTooltip(row, historyTooltip(g.key, lastHistory));
     box.appendChild(row);
     animateWidth(row.querySelector('.fill'), previousPct, g.pct);
     animatePctText(row.querySelector('.gauge-pct'), previousPct, g.pct, 1);
