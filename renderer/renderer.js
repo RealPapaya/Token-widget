@@ -41,6 +41,9 @@ const LABELS = {
   seven_day_sonnet: '本週 · Sonnet',
   seven_day_oauth_apps: '本週 · 連線應用程式',
   seven_day_cowork: '本週 · Cowork',
+  seven_day_fable: '本週 · Fable',
+  five_hour_fable: 'Fable Session（5 小時）',
+  fable: 'Fable 額度',
   cinder_cove: 'Claude Code / Cowork 額度',
   amber_ladder: 'Amber Ladder 額度',
   omelette_promotional: 'Omelette Promotional 額度',
@@ -56,12 +59,16 @@ function normalizeGaugeKey(key) {
 
 function isSpecialCategoryKey(key) {
   const normalized = normalizeGaugeKey(key);
+  if (/(?:^|_)fable(?:_|$)/.test(normalized)) return true; // Fable quota lives in 特殊分類
   return !ONE_TIME.has(normalized) && !/^(?:five_hour|seven_day)(?:_|$)/.test(normalized);
 }
 
 function labelForGauge(key) {
   const normalized = normalizeGaugeKey(key);
-  return LABELS[key] || LABELS[normalized] || prettifyKey(key);
+  if (LABELS[key] || LABELS[normalized]) return LABELS[key] || LABELS[normalized];
+  // Other Fable-scoped keys the API may add (e.g. seven_day_fable_xxx).
+  if (/(?:^|_)fable(?:_|$)/.test(normalized)) return `Fable 額度 · ${prettifyKey(key)}`;
+  return prettifyKey(key);
 }
 
 // A rolling 7-day window never resets more than 7 days out. When it does, the
@@ -194,7 +201,7 @@ function pctClassForGauge(g) {
 function normalize(data) {
   const skip = new Set(['limits', 'spend', 'extra_usage', 'member_dashboard_available']);
   const gauges = [];
-  const order = ['five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet', 'amber_ladder', 'omelette_promotional'];
+  const order = ['five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet', 'five_hour_fable', 'seven_day_fable', 'fable', 'amber_ladder', 'omelette_promotional'];
   for (const [key, val] of Object.entries(data)) {
     if (skip.has(key) || !val || typeof val !== 'object' || Array.isArray(val)) continue;
     if (!showAmberLadder && isSpecialCategoryKey(key)) continue;

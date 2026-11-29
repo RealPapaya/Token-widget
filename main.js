@@ -67,6 +67,7 @@ const DEFAULTS = {
 const ONE_TIME = new Set(['cinder_cove']);
 function isSpecialCategoryKey(key) {
   const normalized = String(key || '').toLowerCase().replace(/[-\s]+/g, '_');
+  if (/(?:^|_)fable(?:_|$)/.test(normalized)) return true; // Fable quota lives in 特殊分類
   return !ONE_TIME.has(normalized) && !/^(?:five_hour|seven_day)(?:_|$)/.test(normalized);
 }
 // Mirrors renderer/gauge-settings.js: Antigravity shows only its Claude and
