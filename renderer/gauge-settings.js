@@ -5,12 +5,12 @@
 // functions so hidden gauges also skip notifications and the tray tooltip.
 // Loaded before renderer.js; reads its `gaugeVisibility` state at call time.
 
-// Antigravity reports one quota per model; by default only its Claude and
-// Gemini Pro quotas are shown.
+// Antigravity reports one quota per model (or per pool); by default only its Claude,
+// pooled Gemini, and Gemini Pro quotas are shown.
 function gaugeVisibleByDefault(key) {
   const m = /^antigravity_(.+)$/.exec(key || '');
   if (!m) return true;
-  return /claude|(?:^|-)pro$/i.test(m[1]);
+  return /claude|^gemini$|(?:^|-)pro$/i.test(m[1]);
 }
 
 function isGaugeVisible(key) {

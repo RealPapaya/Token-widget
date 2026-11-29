@@ -347,7 +347,175 @@ function modelsFromAuthorized(auth) {
   return out;
 }
 
-const AG_MODEL_ORDER = ['claude-4-5', 'g3-pro', 'g3-flash', 'g3-image'];
+const AG_MODEL_ORDER = ['claude-4-5', 'g3-pro', 'g3-flash', 'g3-image', 'claude', 'gemini', 'gpt-oss'];
+
+// ---------- Antigravity CLI (agy) live quota ----------
+// The official `agy` CLI keeps quota in memory only: it polls Google's
+// fetchAvailableModels about once a minute and never writes the result to
+// disk. Its local language server needs a CSRF token that also lives only in
+// memory. So the one reliable source is the same API, called with agy's own
+// OAuth token from Windows Credential Manager (target `gemini:antigravity`).
+// The token is sent only to Google's cloudcode-pa endpoints.
+const AG_CLI_DIR = path.join(os.homedir(), '.gemini', 'antigravity-cli');
+const AG_CLI_EXE = path.join(
+  process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
+  'agy', 'bin', 'agy.exe'
+);
+const AG_CRED_TARGET = 'gemini:antigravity';
+// agy itself talks to the daily host; the prod host is a fallback.
+const AG_QUOTA_HOSTS = ['daily-cloudcode-pa.googleapis.com', 'cloudcode-pa.googleapis.com'];
+const AG_USER_AGENT = `antigravity/1.5.20 ${process.platform === 'win32' ? 'windows' : process.platform}/amd64`;
+
+const CRED_READ_PS = `
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class AgCred {
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+  public struct CREDENTIAL { public int Flags; public int Type; public string TargetName; public string Comment; public long LastWritten; public int CredentialBlobSize; public IntPtr CredentialBlob; public int Persist; public int AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName; }
+  [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool CredReadW(string t, int type, int flags, out IntPtr c);
+  [DllImport("advapi32.dll")] public static extern void CredFree(IntPtr c);
+  public static string Read(string t){ IntPtr p; if(!CredReadW(t,1,0,out p)) return ""; var c=(CREDENTIAL)Marshal.PtrToStructure(p,typeof(CREDENTIAL)); var b=new byte[c.CredentialBlobSize]; Marshal.Copy(c.CredentialBlob,b,0,b.Length); CredFree(p); return Convert.ToBase64String(b); }
+}
+'@
+[Console]::Out.Write([AgCred]::Read('${AG_CRED_TARGET}'))
+`;
+
+// Read agy's OAuth token. Resolves { accessToken, expiresAt } or null.
+// Windows only; other platforms keep it in their own keychain.
+function readCliToken() {
+  if (process.platform !== 'win32') return Promise.resolve(null);
+  const { execFile } = require('child_process');
+  const encoded = Buffer.from(CRED_READ_PS, 'utf16le').toString('base64');
+  return new Promise((resolve) => {
+    execFile('powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
+      { windowsHide: true, timeout: 15000, maxBuffer: 1024 * 1024 },
+      (err, stdout) => {
+        if (err || !stdout) return resolve(null);
+        try {
+          const j = JSON.parse(Buffer.from(String(stdout).trim(), 'base64').toString('utf8'));
+          const tok = j.token || j;
+          if (!tok.access_token) return resolve(null);
+          const exp = Date.parse(tok.expiry);
+          resolve({ accessToken: tok.access_token, expiresAt: Number.isFinite(exp) ? exp : 0 });
+        } catch { resolve(null); }
+      });
+  });
+}
+
+let cachedToken = null;
+// Reuse the token until it is about to expire. agy refreshes the stored token
+// while it runs, so an expired one is re-read before giving up.
+async function cliToken() {
+  if (cachedToken && cachedToken.expiresAt - Date.now() > 60 * 1000) return cachedToken;
+  cachedToken = await readCliToken();
+  return cachedToken;
+}
+
+const AG_PROVIDER_LABELS = {
+  MODEL_PROVIDER_ANTHROPIC: ['claude', 'Claude 模型'],
+  MODEL_PROVIDER_GOOGLE: ['gemini', 'Gemini 模型'],
+  MODEL_PROVIDER_OPENAI: ['gpt-oss', 'GPT-OSS 模型'],
+};
+
+function providerOf(id, m) {
+  const known = AG_PROVIDER_LABELS[m.modelProvider];
+  if (known) return known;
+  if (/claude/i.test(id)) return AG_PROVIDER_LABELS.MODEL_PROVIDER_ANTHROPIC;
+  if (/gemini/i.test(id)) return AG_PROVIDER_LABELS.MODEL_PROVIDER_GOOGLE;
+  if (/gpt/i.test(id)) return AG_PROVIDER_LABELS.MODEL_PROVIDER_OPENAI;
+  return null;
+}
+
+// fetchAvailableModels lists ~20 models, but they draw from a few shared
+// pools (all Claude models share one, all Gemini text models another). Group
+// models with the same provider + remaining fraction + reset time into one
+// gauge so the list shows pools, not every model variant. Internal models
+// (tab completion, `chat_*`) have no displayName and are skipped.
+function modelsFromAvailable(json) {
+  const models = json && json.models;
+  if (!models || typeof models !== 'object') return [];
+  const pools = new Map();
+  for (const [id, m] of Object.entries(models)) {
+    const q = m && m.quotaInfo;
+    if (!q || typeof q.remainingFraction !== 'number' || !m.displayName || m.isInternal) continue;
+    const prov = providerOf(id, m);
+    if (!prov) continue;
+    const resetMs = q.resetTime ? Date.parse(q.resetTime) : NaN;
+    const poolKey = `${prov[0]}|${q.remainingFraction}|${q.resetTime || ''}`;
+    if (!pools.has(poolKey)) {
+      pools.set(poolKey, { prov, fraction: q.remainingFraction, resetMs, names: [] });
+    }
+    pools.get(poolKey).names.push(m.displayName);
+  }
+  const perProvider = {};
+  for (const p of pools.values()) perProvider[p.prov[0]] = (perProvider[p.prov[0]] || 0) + 1;
+  const seen = {};
+  const out = [];
+  for (const p of pools.values()) {
+    const [pid, plabel] = p.prov;
+    seen[pid] = (seen[pid] || 0) + 1;
+    const multi = perProvider[pid] > 1;
+    // A provider split across pools gets the shortest model name as a hint.
+    const hint = multi ? p.names.slice().sort((a, b) => a.length - b.length)[0] : '';
+    out.push({
+      id: multi && seen[pid] > 1 ? `${pid}-${seen[pid]}` : pid,
+      label: hint ? `${plabel} · ${hint}` : plabel,
+      ...normalizeWindow(Math.max(0, Math.min(100, (1 - p.fraction) * 100)),
+        Number.isFinite(p.resetMs) ? p.resetMs : null),
+    });
+  }
+  return out;
+}
+
+// Live quota for the signed-in agy account. Resolves
+// { models, updatedAt, source: 'cli' } or { error } when it cannot be read.
+async function fetchCliUsage() {
+  const tok = await cliToken();
+  if (!tok) return { error: 'no-token' };
+  if (tok.expiresAt && tok.expiresAt <= Date.now()) return { error: 'token-expired' };
+  let lastErr = 'network';
+  for (const host of AG_QUOTA_HOSTS) {
+    try {
+      const res = await fetch(`https://${host}/v1internal:fetchAvailableModels`, {
+        method: 'POST',
+        // Without an Antigravity User-Agent the API answers 403 PERMISSION_DENIED.
+        headers: {
+          Authorization: `Bearer ${tok.accessToken}`,
+          'Content-Type': 'application/json',
+          'User-Agent': AG_USER_AGENT,
+        },
+        body: '{}',
+        signal: AbortSignal.timeout(15000),
+      });
+      if (res.status === 401) {
+        cachedToken = null;   // force a re-read next poll; agy may have rotated it
+        return { error: 'token-expired' };
+      }
+      if (res.status === 403) cachedToken = null;
+      if (!res.ok) { lastErr = `http-${res.status}`; continue; }
+      const models = modelsFromAvailable(await res.json());
+      if (!models.length) { lastErr = 'empty'; continue; }
+      models.sort((a, b) => {
+        const ia = AG_MODEL_ORDER.indexOf(a.id), ib = AG_MODEL_ORDER.indexOf(b.id);
+        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+      });
+      return { models, updatedAt: Date.now(), source: 'cli' };
+    } catch {
+      lastErr = 'network';
+    }
+  }
+  return { error: lastErr };
+}
+
+// True when the official agy CLI is installed or has run on this machine.
+function hasAgyCli() {
+  for (const p of [AG_CLI_DIR, AG_CLI_EXE]) {
+    try { fs.statSync(p); return true; } catch {}
+  }
+  return false;
+}
 
 // Read the CLI's cached quota. Returns { models, updatedAt, email } or null.
 // `models` is [{ id, label, pct, resetsAt }] ordered for display.
@@ -356,6 +524,9 @@ function readCliUsage(cacheDir = AG_COCKPIT_CACHE) {
   const auth = readNewestJson(path.join(cacheDir, 'quota_api_v1_plugin', 'authorized'));
   let models = modelsFromHistory(hist);
   if (!models.length) models = modelsFromAuthorized(auth);
+  // Newer model ids (claude-opus-5-5-*, gemini-3.x-*) have no AG_MODEL_LABELS
+  // entry; the payload has the same shape as fetchAvailableModels, so pool them.
+  if (!models.length && auth) models = modelsFromAvailable(auth.payload);
   if (!models.length) return null;
   models.sort((a, b) => {
     const ia = AG_MODEL_ORDER.indexOf(a.id), ib = AG_MODEL_ORDER.indexOf(b.id);
@@ -372,8 +543,9 @@ function readCliUsage(cacheDir = AG_COCKPIT_CACHE) {
   };
 }
 
-// True when the CLI has written a quota cache on this machine.
+// True when the agy CLI is present or a Cockpit quota cache exists.
 function hasAntigravityCli(cacheDir = AG_COCKPIT_CACHE) {
+  if (hasAgyCli()) return true;
   for (const sub of [['quota_history'], ['quota_api_v1_plugin', 'authorized']]) {
     try {
       if (fs.readdirSync(path.join(cacheDir, ...sub)).some((n) => n.endsWith('.json'))) return true;
@@ -391,6 +563,8 @@ module.exports = {
   AG_STATE_DB,
   AG_COCKPIT_CACHE,
   readCliUsage,
+  fetchCliUsage,
+  modelsFromAvailable,
   hasAntigravityCli,
   readSqliteTable,
   decodeProto,

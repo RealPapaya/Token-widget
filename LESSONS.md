@@ -15,6 +15,11 @@ Machine-global lessons go to `C:\Users\morris_hsueh\.agents\institution\lessons.
 
 ---
 
+## agy-cli-keeps-quota-in-memory-only (2026-11-29)
+- Trap: 官方 `agy` CLI（1.5.x）不會寫 `~/.antigravity_cockpit/cache`，那是第三方 Cockpit 擴充套件的路徑。agy 的資料在 `~/.gemini/antigravity-cli/`，額度每分鐘從 `daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels` 抓，只存在記憶體。本機 language server（port 在 `cli.log`）要 CSRF token，也只在記憶體。OAuth token 在 Windows 認證管理員 `gemini:antigravity`。
+- Cost: 只裝 CLI 的使用者（含本機）完全看不到 Antigravity gauge。
+- Rule: 不能只靠 Cockpit 快取偵測 Antigravity。要讀 CLI 額度就得用使用者 token 呼叫 fetchAvailableModels；讀認證管理員前必須先取得使用者同意。
+
 ## fixed-tooltip-shrinks-near-the-right-edge (2026-10-15)
 - Trap: A `position: fixed` tooltip shrinks to fit the space between its `left` and the viewport's right edge. `transform: translate(-50%/-100%)` moves it afterward but does not give back the width. The clamp in `positionTooltip()` then measures the already-squeezed box.
 - Cost: Tooltips on the right-side header buttons (縮小) wrapped one character per line and showed as a tall, narrow box.

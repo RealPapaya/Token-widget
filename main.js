@@ -75,7 +75,7 @@ function isSpecialCategoryKey(key) {
 function gaugeVisibleByDefault(key) {
   const m = /^antigravity_(.+)$/.exec(key || '');
   if (!m) return true;
-  return /claude|(?:^|-)pro$/i.test(m[1]);
+  return /claude|^gemini$|(?:^|-)pro$/i.test(m[1]);
 }
 function isGaugeVisible(key) {
   const overrides = settings.gaugeVisibility || {};
@@ -353,18 +353,47 @@ function codexGauges(codex) {
   return out;
 }
 
-// Antigravity's CLI writes a quota cache but nothing refreshes it in the
-// background, so a snapshot older than a day is flagged rather than shown as
-// live truth. Purely local: no network call.
+// Antigravity sources, freshest first:
+//   1. live fetchAvailableModels with the agy CLI's own token (antigravity.js)
+//   2. the third-party Cockpit extension's cache, when it is under a day old
+//   3. our last live snapshot (agy not running and its token expired)
+//   4. an older Cockpit cache
+// Anything not live is flagged `stale` so the renderer labels it as cached.
 const ANTIGRAVITY_STALE_MS = 24 * 60 * 60 * 1000;
-function readAntigravityUsage() {
-  let usage;
-  try { usage = antigravity.readCliUsage(); } catch { return null; }
-  if (!usage) return null;
-  return {
-    ...usage,
-    stale: !usage.updatedAt || (Date.now() - usage.updatedAt) > ANTIGRAVITY_STALE_MS,
-  };
+const agCachePath = () => path.join(app.getPath('userData'), 'antigravity-cache.json');
+let lastAgLive = null;
+function loadAgCache() {
+  if (lastAgLive) return lastAgLive;
+  try {
+    const c = JSON.parse(fs.readFileSync(agCachePath(), 'utf8'));
+    if (c && Array.isArray(c.models) && c.models.length) lastAgLive = c;
+  } catch {}
+  return lastAgLive;
+}
+function saveAgCache(usage) {
+  lastAgLive = usage;
+  try { fs.writeFileSync(agCachePath(), JSON.stringify(usage)); } catch {}
+}
+async function readAntigravityUsage() {
+  let live = null;
+  try { live = await antigravity.fetchCliUsage(); } catch { live = null; }
+  if (live && Array.isArray(live.models) && live.models.length) {
+    saveAgCache(live);
+    return { ...live, stale: false };
+  }
+  let cockpit = null;
+  try { cockpit = antigravity.readCliUsage(); } catch { cockpit = null; }
+  const cockpitFresh = cockpit && cockpit.updatedAt
+    && (Date.now() - cockpit.updatedAt) <= ANTIGRAVITY_STALE_MS;
+  if (cockpitFresh) return { ...cockpit, stale: false };
+  const snap = loadAgCache();
+  const best = [snap, cockpit].filter(Boolean)
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+  if (!best) return null;
+  // A cached window whose reset has passed has rolled over to a fresh 0%.
+  const models = best.models.map((m) => (m.resetsAt && Date.parse(m.resetsAt) <= Date.now()
+    ? { ...m, pct: 0, resetsAt: null } : m));
+  return { ...best, models, stale: true, liveError: live && live.error };
 }
 
 function antigravityGauges(ag) {
@@ -389,7 +418,7 @@ function pollNow() {
 async function runPoll() {
   const [result, local] = await Promise.all([fetchUsage(), scanLocalUsage()]);
   const codex = await fetchCodexUsage(local);
-  const ag = settings.showAntigravity ? readAntigravityUsage() : null;
+  const ag = settings.showAntigravity ? await readAntigravityUsage() : null;
   // On API failure (other than missing local credentials), check whether
   // Anthropic is having a global incident so the footer can say so.
   let serviceStatus = null;
