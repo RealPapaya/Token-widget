@@ -364,6 +364,7 @@ const AG_CLI_EXE = path.join(
 const AG_CRED_TARGET = 'gemini:antigravity';
 // agy itself talks to the daily host; the prod host is a fallback.
 const AG_QUOTA_HOSTS = ['daily-cloudcode-pa.googleapis.com', 'cloudcode-pa.googleapis.com'];
+const AG_FIVE_HOUR_MAX_MS = 5.5 * 60 * 60 * 1000;   // half an hour of clock slack
 const AG_USER_AGENT = `antigravity/1.5.20 ${process.platform === 'win32' ? 'windows' : process.platform}/amd64`;
 
 const CRED_READ_PS = `
@@ -459,9 +460,15 @@ function modelsFromAvailable(json) {
     const multi = perProvider[pid] > 1;
     // A provider split across pools gets the shortest model name as a hint.
     const hint = multi ? p.names.slice().sort((a, b) => a.length - b.length)[0] : '';
+    // Antigravity pools are rolling 5-hour windows: an unused pool resets
+    // exactly 5h from now, a used one 5h after its first request. A reset
+    // further out is some other limit, so it is left untagged.
+    const fiveHour = Number.isFinite(p.resetMs) && p.resetMs - Date.now() <= AG_FIVE_HOUR_MAX_MS;
+    const base = hint ? `${plabel} · ${hint}` : plabel;
     out.push({
       id: multi && seen[pid] > 1 ? `${pid}-${seen[pid]}` : pid,
-      label: hint ? `${plabel} · ${hint}` : plabel,
+      label: fiveHour ? `${base}（5 小時）` : base,
+      window: fiveHour ? 'five_hour' : null,
       ...normalizeWindow(Math.max(0, Math.min(100, (1 - p.fraction) * 100)),
         Number.isFinite(p.resetMs) ? p.resetMs : null),
     });

@@ -304,6 +304,7 @@ function antigravityGauges(ag) {
     oneTime: false,
     dollars: null,
     brand: 'antigravity',
+    window: m.window || null,
     subtext: ag.stale ? `快取資料 ${fmtStaleAge(ag.updatedAt)}` : '',
   }));
 }
@@ -1359,8 +1360,10 @@ function setManualRefreshActive(active) {
   renderStatus();
 }
 // 'five_hour' / 'seven_day' for the main rolling-window gauges (Claude and
-// Codex), null for everything else (per-model weekly, credits, Antigravity).
+// Codex, plus Antigravity pools tagged by antigravity.js), null for everything
+// else (per-model weekly, credits).
 function gaugeWindow(g) {
+  if (g.window) return g.window;
   const m = /(?:^|_)(five_hour|seven_day)$/.exec(normalizeGaugeKey(g.key));
   return m ? m[1] : null;
 }
