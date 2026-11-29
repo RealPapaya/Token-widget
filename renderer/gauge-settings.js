@@ -10,7 +10,7 @@
 function gaugeVisibleByDefault(key) {
   const m = /^antigravity_(.+)$/.exec(key || '');
   if (!m) return true;
-  return /claude|^gemini$|(?:^|-)pro$/i.test(m[1]);
+  return /claude|^gemini(?:-weekly)?$|(?:^|-)pro$/i.test(m[1]);
 }
 
 function isGaugeVisible(key) {

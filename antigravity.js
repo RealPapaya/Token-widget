@@ -347,7 +347,7 @@ function modelsFromAuthorized(auth) {
   return out;
 }
 
-const AG_MODEL_ORDER = ['claude-4-5', 'g3-pro', 'g3-flash', 'g3-image', 'claude', 'gemini', 'gpt-oss'];
+const AG_MODEL_ORDER = ['claude-4-5', 'g3-pro', 'g3-flash', 'g3-image', 'claude', 'claude-weekly', 'gemini', 'gemini-weekly', 'gpt-oss', 'gpt-oss-weekly'];
 
 // ---------- Antigravity CLI (agy) live quota ----------
 // The official `agy` CLI keeps quota in memory only: it polls Google's
@@ -415,9 +415,9 @@ async function cliToken() {
 }
 
 const AG_PROVIDER_LABELS = {
-  MODEL_PROVIDER_ANTHROPIC: ['claude', 'Claude 模型'],
-  MODEL_PROVIDER_GOOGLE: ['gemini', 'Gemini 模型'],
-  MODEL_PROVIDER_OPENAI: ['gpt-oss', 'GPT-OSS 模型'],
+  MODEL_PROVIDER_ANTHROPIC: ['claude', 'Claude'],
+  MODEL_PROVIDER_GOOGLE: ['gemini', 'Gemini'],
+  MODEL_PROVIDER_OPENAI: ['gpt-oss', 'GPT-OSS'],
 };
 
 function providerOf(id, m) {
@@ -476,8 +476,76 @@ function modelsFromAvailable(json) {
   return out;
 }
 
+function agPost(host, method, accessToken, body) {
+  return fetch(`https://${host}/v1internal:${method}`, {
+    method: 'POST',
+    // Without an Antigravity User-Agent the API answers 403 PERMISSION_DENIED.
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+      'User-Agent': AG_USER_AGENT,
+    },
+    body: JSON.stringify(body || {}),
+    signal: AbortSignal.timeout(15000),
+  });
+}
+
+// retrieveUserQuotaSummary groups models that share limits, e.g.
+// "Claude and GPT models" with a `5h` and a `weekly` bucket. It is the only
+// source of the weekly limit. Group ids come from the providers each group
+// names, so "Claude and GPT models" -> 'claude' and covers claude + gpt-oss.
+const AG_WINDOWS = {
+  '5h': { window: 'five_hour', suffix: '', label: '（5 小時）' },
+  weekly: { window: 'seven_day', suffix: '-weekly', label: '（本週）' },
+};
+
+function summaryGroupInfo(g) {
+  const text = `${g.displayName || ''} ${g.description || ''}`;
+  const covers = [];
+  if (/claude/i.test(text)) covers.push('claude');
+  if (/gemini/i.test(text)) covers.push('gemini');
+  if (/gpt/i.test(text)) covers.push('gpt-oss');
+  if (!covers.length) return null;
+  const id = covers[0];
+  const label = covers.includes('claude') && covers.includes('gpt-oss') ? 'Claude / GPT'
+    : id === 'claude' ? 'Claude' : id === 'gemini' ? 'Gemini' : 'GPT-OSS';
+  return { id, label, covers };
+}
+
+// pools: modelsFromAvailable() output, used for a 5h reset time when the
+// summary bucket has none (the daily host omits resetTime).
+function modelsFromSummary(json, pools) {
+  const out = [];
+  const covered = new Set();
+  for (const g of (json && json.groups) || []) {
+    const info = summaryGroupInfo(g);
+    if (!info) continue;
+    for (const b of g.buckets || []) {
+      const w = AG_WINDOWS[b.window];
+      if (!w || typeof b.remainingFraction !== 'number') continue;
+      let resetMs = b.resetTime ? Date.parse(b.resetTime) : NaN;
+      if (!Number.isFinite(resetMs) && w.window === 'five_hour') {
+        const pool = pools.find((p) => p.id === info.id && p.resetsAt);
+        if (pool) resetMs = Date.parse(pool.resetsAt);
+      }
+      out.push({
+        id: `${info.id}${w.suffix}`,
+        label: `${info.label}${w.label}`,
+        window: w.window,
+        ...normalizeWindow(Math.max(0, Math.min(100, (1 - b.remainingFraction) * 100)),
+          Number.isFinite(resetMs) ? resetMs : null),
+      });
+    }
+    info.covers.forEach((c) => covered.add(c));
+  }
+  return { models: out, covered };
+}
+
 // Live quota for the signed-in agy account. Resolves
 // { models, updatedAt, source: 'cli' } or { error } when it cannot be read.
+// The daily host comes first because that is the one agy uses, and its usage
+// numbers differ from the prod host's.
+let cachedProject = null;
 async function fetchCliUsage() {
   const tok = await cliToken();
   if (!tok) return { error: 'no-token' };
@@ -485,25 +553,31 @@ async function fetchCliUsage() {
   let lastErr = 'network';
   for (const host of AG_QUOTA_HOSTS) {
     try {
-      const res = await fetch(`https://${host}/v1internal:fetchAvailableModels`, {
-        method: 'POST',
-        // Without an Antigravity User-Agent the API answers 403 PERMISSION_DENIED.
-        headers: {
-          Authorization: `Bearer ${tok.accessToken}`,
-          'Content-Type': 'application/json',
-          'User-Agent': AG_USER_AGENT,
-        },
-        body: '{}',
-        signal: AbortSignal.timeout(15000),
-      });
+      const res = await agPost(host, 'fetchAvailableModels', tok.accessToken, {});
       if (res.status === 401) {
         cachedToken = null;   // force a re-read next poll; agy may have rotated it
         return { error: 'token-expired' };
       }
       if (res.status === 403) cachedToken = null;
       if (!res.ok) { lastErr = `http-${res.status}`; continue; }
-      const models = modelsFromAvailable(await res.json());
-      if (!models.length) { lastErr = 'empty'; continue; }
+      const pools = modelsFromAvailable(await res.json());
+      if (!pools.length) { lastErr = 'empty'; continue; }
+
+      // Weekly + 5h limits per group. Best effort: without it the per-model
+      // pools still give the 5h picture.
+      let summary = { models: [], covered: new Set() };
+      try {
+        if (!cachedProject) {
+          const lca = await agPost(host, 'loadCodeAssist', tok.accessToken,
+            { metadata: { ideType: 'ANTIGRAVITY' } });
+          if (lca.ok) cachedProject = (await lca.json()).cloudaicompanionProject || null;
+        }
+        const sr = await agPost(host, 'retrieveUserQuotaSummary', tok.accessToken,
+          cachedProject ? { project: cachedProject } : {});
+        if (sr.ok) summary = modelsFromSummary(await sr.json(), pools);
+      } catch {}
+
+      const models = summary.models.concat(pools.filter((p) => !summary.covered.has(p.id.replace(/-\d+$/, ''))));
       models.sort((a, b) => {
         const ia = AG_MODEL_ORDER.indexOf(a.id), ib = AG_MODEL_ORDER.indexOf(b.id);
         return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
