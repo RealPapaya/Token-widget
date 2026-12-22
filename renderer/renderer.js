@@ -27,6 +27,21 @@ const BRAND_NAMES = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravit
 function brandName(brand) {
   return BRAND_NAMES[brand] || 'Claude';
 }
+// Plan / seat label from the OAuth credentials. Claude Code itself treats
+// team + default_claude_max_5x as a Team Premium seat (isTeamPremiumSubscriber).
+const PLAN_NAMES = { free: 'Free', pro: 'Pro', max: 'Max', team: 'Team', enterprise: 'Enterprise' };
+function planLabel(plan) {
+  const type = plan && plan.subscriptionType;
+  if (!type) return '';
+  const tier = plan.rateLimitTier || '';
+  const name = PLAN_NAMES[type] || type;
+  if (type === 'team') return `${name} · ${tier === 'default_claude_max_5x' ? 'Premium' : 'Standard'}`;
+  if (type === 'max') {
+    if (tier === 'default_claude_max_20x') return `${name} 20x`;
+    if (tier === 'default_claude_max_5x') return `${name} 5x`;
+  }
+  return name;
+}
 function brandLogoSvg(brand) {
   if (brand === 'codex') return codexLogoSvg();
   if (brand === 'antigravity') return antigravityLogoSvg();
@@ -41,9 +56,6 @@ const LABELS = {
   seven_day_sonnet: '本週 · Sonnet',
   seven_day_oauth_apps: '本週 · 連線應用程式',
   seven_day_cowork: '本週 · Cowork',
-  seven_day_fable: '本週 · Fable',
-  five_hour_fable: 'Fable Session（5 小時）',
-  fable: 'Fable 額度',
   cinder_cove: 'Claude Code / Cowork 額度',
   amber_ladder: 'Amber Ladder 額度',
   omelette_promotional: 'Omelette Promotional 額度',
@@ -59,16 +71,13 @@ function normalizeGaugeKey(key) {
 
 function isSpecialCategoryKey(key) {
   const normalized = normalizeGaugeKey(key);
-  if (/(?:^|_)fable(?:_|$)/.test(normalized)) return true; // Fable quota lives in 特殊分類
   return !ONE_TIME.has(normalized) && !/^(?:five_hour|seven_day)(?:_|$)/.test(normalized);
 }
 
 function labelForGauge(key) {
   const normalized = normalizeGaugeKey(key);
-  if (LABELS[key] || LABELS[normalized]) return LABELS[key] || LABELS[normalized];
-  // Other Fable-scoped keys the API may add (e.g. seven_day_fable_xxx).
-  if (/(?:^|_)fable(?:_|$)/.test(normalized)) return `Fable 額度 · ${prettifyKey(key)}`;
-  return prettifyKey(key);
+  const model = /^seven_day_(.+)$/.exec(normalized);
+  return LABELS[key] || LABELS[normalized] || (model ? `本週 · ${prettifyKey(model[1])}` : prettifyKey(key));
 }
 
 // A rolling 7-day window never resets more than 7 days out. When it does, the
@@ -201,7 +210,7 @@ function pctClassForGauge(g) {
 function normalize(data) {
   const skip = new Set(['limits', 'spend', 'extra_usage', 'member_dashboard_available']);
   const gauges = [];
-  const order = ['five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet', 'five_hour_fable', 'seven_day_fable', 'fable', 'amber_ladder', 'omelette_promotional'];
+  const order = ['five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet', 'amber_ladder', 'omelette_promotional'];
   for (const [key, val] of Object.entries(data)) {
     if (skip.has(key) || !val || typeof val !== 'object' || Array.isArray(val)) continue;
     if (!showAmberLadder && isSpecialCategoryKey(key)) continue;
@@ -243,6 +252,7 @@ function normalize(data) {
 let currentGauges = [];
 let lastFetchedAt = null;
 let lastError = null;
+let lastRetryAt = null;
 let collapsed = false;
 let showClaude = true;
 let showAmberLadder = false;
@@ -265,9 +275,14 @@ let manualRefreshPendingGreen = false;
 let manualRefreshSawUsage = false;
 let lastData = null;   // raw Anthropic payload, kept so a settings change can re-normalize
 let lastClaudeLocal = null;
+let lastHistory = null; // { five_hour: [{ pct, endedAt }], seven_day: [...] } from main's usage-history.js
+let lastPlan = null;   // { subscriptionType, rateLimitTier } from local OAuth credentials
 let lastCodex = null;  // latest Codex snapshot from main
+let lastCodexLocal = null;
 let lastAntigravity = null; // latest Antigravity CLI snapshot from main
+let lastAntigravityLocal = null;
 let lastServiceStatus = null; // Anthropic status page snapshot (only set when the API errored)
+const collapsedUsageBrands = {};
 
 // Build gauge rows for Codex (OpenAI) usage. Same shape as normalize()'s rows,
 // tagged brand:'codex' so they render with the OpenAI logo and a blue bar.
@@ -284,10 +299,12 @@ function codexGauges(codex) {
       oneTime: false,
       dollars: null,
       brand: 'codex',
+      subtext: codex.live ? '' : `離線快照 ${fmtStaleAge(codex.updatedAt)}`,
     });
   };
   add(codex.fiveHour, '目前 Session（5 小時）', 'codex_five_hour');
   add(codex.sevenDay, '本週用量', 'codex_seven_day');
+  add(codex.monthly, '每月用量', 'codex_monthly');
   return out;
 }
 
@@ -304,7 +321,7 @@ function antigravityGauges(ag) {
     oneTime: false,
     dollars: null,
     brand: 'antigravity',
-    window: m.window || null,
+    window: /-5h$/.test(m.id) ? 'five_hour' : (/-weekly$/.test(m.id) ? 'seven_day' : null),
     subtext: ag.stale ? `快取資料 ${fmtStaleAge(ag.updatedAt)}` : '',
   }));
 }
@@ -611,14 +628,6 @@ const USAGE_PERIODS = [
   { key: 'all', label: '全部', days: null, icon: 'M4 6h16M4 12h16M4 18h16' },
 ];
 
-const CLAUDE_RATES_PER_MTOK = {
-  sonnet: { input: 2, cacheRead: 0.2, cacheWrite: 2.5, output: 10, label: 'Claude Sonnet 5 估' },
-  opus: { input: 5, cacheRead: 0.5, cacheWrite: 6.25, output: 25, label: 'Claude Opus 4.8 估' },
-  haiku: { input: 1, cacheRead: 0.1, cacheWrite: 1.25, output: 5, label: 'Claude Haiku 4.5 估' },
-  fallback: { input: 2, cacheRead: 0.2, cacheWrite: 2.5, output: 10, label: 'Claude Sonnet 5 估' },
-};
-const CODEX_RATE_PER_MTOK = { input: 1.75, cacheRead: 0.175, output: 14, label: 'Codex gpt-5.3-codex 估' };
-
 function currentUsagePeriod() {
   return USAGE_PERIODS.find((p) => p.key === usagePeriodKey) || USAGE_PERIODS[1];
 }
@@ -632,87 +641,22 @@ function sessionDateValue(session) {
   return Number.isFinite(t) ? t : 0;
 }
 
-function filterSessionsByPeriod(sessions) {
-  const period = currentUsagePeriod();
-  const rows = Array.isArray(sessions) ? sessions : [];
-  if (!period.days) return rows.slice();
-  // Calendar days, like the Claude day buckets: 1日 = since local midnight.
-  const start = new Date();
-  start.setHours(0, 0, 0, 0);
-  start.setDate(start.getDate() - (period.days - 1));
-  return rows.filter((s) => sessionDateValue(s) >= start.getTime());
+function costOf(usage) {
+  return ((usage && usage.cost) || []).reduce((sum, v) => sum + v, 0);
 }
 
-function sessionTotal(sessions, key) {
-  return sessions.reduce((sum, s) => sum + (Number(s[key]) || 0), 0);
-}
-
-function cacheInputDenominator(input, cached, cacheWrite, total) {
-  const cacheTokens = Number(cached) || 0;
-  const inputTokens = (Number(input) || 0) + cacheTokens + (Number(cacheWrite) || 0);
-  if (inputTokens >= cacheTokens) return inputTokens;
-  return Math.max(cacheTokens, Number(total) || 0);
-}
-
-function rateForClaudeModel(model) {
-  model = String(model || '').toLowerCase();
-  if (model.includes('opus')) return CLAUDE_RATES_PER_MTOK.opus;
-  if (model.includes('haiku')) return CLAUDE_RATES_PER_MTOK.haiku;
-  if (model.includes('sonnet')) return CLAUDE_RATES_PER_MTOK.sonnet;
-  return CLAUDE_RATES_PER_MTOK.fallback;
-}
-
-function rateForClaudeSession(session) {
-  return rateForClaudeModel(session && session.model);
-}
-
-function claudeCostAtRate(u, rate) {
-  return (((Number(u.inputTokens) || 0) * rate.input) + ((Number(u.cachedInputTokens) || 0) * rate.cacheRead) +
-    ((Number(u.cacheCreationInputTokens) || 0) * rate.cacheWrite) + ((Number(u.outputTokens) || 0) * rate.output)) / 1000000;
-}
-
-function estimateSessionCost(session, brand) {
+// Costs are priced per request in the scanner (pricing.js); this only adds them up.
+function estimateSessionCost(session) {
   if (typeof session.costUsd === 'number' && Number.isFinite(session.costUsd)) return session.costUsd;
-  const input = Number(session.inputTokens) || 0;
-  const cached = Number(session.cachedInputTokens) || 0;
-  const output = Number(session.outputTokens) || 0;
-  if (brand === 'claude') {
-    // Sessions that mix models (Opus main + Haiku subagents) are priced per model.
-    if (session.modelUsage) {
-      return Object.entries(session.modelUsage).reduce((sum, [m, u]) => sum + claudeCostAtRate(u, rateForClaudeModel(m)), 0);
-    }
-    return claudeCostAtRate(session, rateForClaudeSession(session));
-  }
-  // Codex counts cached tokens inside input_tokens (and reasoning inside output).
-  const fresh = Math.max(0, input - cached);
-  return ((fresh * CODEX_RATE_PER_MTOK.input) + (cached * CODEX_RATE_PER_MTOK.cacheRead) + (output * CODEX_RATE_PER_MTOK.output)) / 1000000;
+  return Object.values(session.modelUsage || {}).reduce((sum, u) => sum + costOf(u), 0);
 }
 
-function estimateSessionsCost(sessions, brand) {
-  return sessions.reduce((sum, s) => sum + estimateSessionCost(s, brand), 0);
+function costNote(sessions, brand) {
+  const unpriced = sessions.some((s) => Object.values(s.modelUsage || {}).some((u) => u.unpricedTokens > 0));
+  if (unpriced) return '部分型號無牌價，未計入';
+  return brand === 'antigravity' ? '以相近牌價估算' : 'API 牌價估算';
 }
 
-function costRateLabel(sessions, brand) {
-  if (sessions.some((s) => typeof s.costUsd === 'number' && Number.isFinite(s.costUsd))) {
-    return brand === 'codex' ? CODEX_RATE_PER_MTOK.label : 'Claude 依工作階段加總估';
-  }
-  if (brand === 'codex') return CODEX_RATE_PER_MTOK.label;
-  const labels = new Set(sessions.flatMap((s) => (s.modelUsage
-    ? Object.keys(s.modelUsage).map((m) => rateForClaudeModel(m).label)
-    : [rateForClaudeSession(s).label])));
-  if (!labels.size) return CLAUDE_RATES_PER_MTOK.fallback.label;
-  return labels.size === 1 ? [...labels][0] : 'Claude 混合模型估';
-}
-
-function renderCostSummary(box, sessions, total, brand) {
-  const row = document.createElement('div');
-  row.className = `usage-cost brand-${brand}`;
-  const cost = estimateSessionsCost(sessions, brand);
-  row.innerHTML =
-    `<span><strong>${fmtCost(cost)}</strong><em>預估</em></span>` +
-    `<span>${fmtTokens(total)} Token · ${escapeHtml(costRateLabel(sessions, brand))}</span>`;
-  box.appendChild(row);
-}
 function fmtSessionTime(iso) {
   if (!iso) return '';
   const d = new Date(iso);
@@ -722,18 +666,32 @@ function fmtSessionTime(iso) {
   });
 }
 
-function appendBrandHeader(box, brand, title) {
+function appendBrandHeader(box, brand, title, meta) {
   const header = document.createElement('div');
   header.className = `brand-header ${brand}`;
-  header.innerHTML = `<span class="brand-dot"></span><span>${escapeHtml(title)}</span>`;
+  header.innerHTML = `<span class="brand-dot"></span><span>${escapeHtml(title)}</span>` +
+    (meta ? `<span class="brand-fold-meta">${escapeHtml(meta)}</span>` : '');
   box.appendChild(header);
 }
 
-function appendAnalysisCategory(box, title) {
-  const header = document.createElement('div');
-  header.className = 'analysis-category';
-  header.textContent = title;
-  box.appendChild(header);
+function appendCollapsibleBrand(box, brand, title, summaryText, hasData, renderBody) {
+  const isCollapsed = collapsedUsageBrands[brand] !== false;
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = `brand-header collapsible ${brand}${isCollapsed ? ' is-collapsed' : ''}`;
+  btn.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+  btn.innerHTML =
+    `<span class="brand-dot"></span><span>${escapeHtml(title)}</span>` +
+    `<span class="brand-fold-meta">${escapeHtml(summaryText || '')}</span>` +
+    `<svg class="brand-chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6l3.5 3.5L11.5 6"/></svg>`;
+  btn.addEventListener('click', () => {
+    collapsedUsageBrands[brand] = !isCollapsed;
+    hideTooltip();
+    renderUsageView();
+    requestResize({ force: true });
+  });
+  box.appendChild(btn);
+  if (!isCollapsed) renderBody(box);
 }
 
 function appendUsageTabs(box) {
@@ -879,7 +837,7 @@ function aggregateProjectSessions(sessions, brand) {
     row.outputTokens += Number(s.outputTokens) || 0;
     row.reasoningOutputTokens += Number(s.reasoningOutputTokens) || 0;
     row.totalTokens += Number(s.totalTokens) || 0;
-    row.costUsd += estimateSessionCost(s, brand);
+    row.costUsd += estimateSessionCost(s);
     row.sessionCount += 1;
     if (!row.startedAt || sessionDateValue(s) < sessionDateValue(row)) row.startedAt = s.startedAt || row.startedAt;
     if (sessionDateValue(s) >= sessionDateValue(row)) {
@@ -896,246 +854,15 @@ function appendEmpty(box, text, className = 'insight-empty') {
   empty.textContent = text;
   box.appendChild(empty);
 }
-function formatPct(pct) {
-  if (typeof pct !== 'number' || !Number.isFinite(pct)) return '';
-  return `${pct.toFixed(1)}%`;
-}
 
-function normalizeHabitPct(value) {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
-  if (value < 0) return null;
-  if (value <= 1) return value * 100;
-  if (value <= 100) return value;
-  return null;
-}
-
-function textPercent(text) {
-  const match = String(text || '').match(/(\d+(?:\.\d+)?)\s*%/);
-  return match ? normalizeHabitPct(Number(match[1])) : null;
-}
-
-function habitKind(text, key) {
-  const s = `${key || ''} ${text || ''}`.toLowerCase();
-  if (s.includes('workflow-subagent')) return 'workflow-subagent';
-  if (s.includes('subagent')) return '子代理';
-  if (s.includes('150k') || s.includes('context')) return '大型上下文';
-  if (s.includes('session')) return '工作階段';
-  if (s.includes('cached')) return '快取';
-  if (s.includes('reasoning')) return '推理';
-  return '使用模式';
-}
-
-function relevantHabitKey(key) {
-  return /habit|insight|pattern|workflow|subagent|context|session|category|breakdown|usage/i.test(key || '');
-}
-
-function collectClaudeHabits(data) {
-  const local = lastClaudeLocal && Array.isArray(lastClaudeLocal.habits) ? lastClaudeLocal.habits : [];
-  if (local.length) return local.map((h) => ({ brand: 'claude', ...h }));
-  const out = [];
-  const seen = new Set();
-  const add = (label, pct, kind, detail) => {
-    if (!label) return;
-    const key = `${label}|${pct ?? ''}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    out.push({ brand: 'claude', label, pct, kind, detail: detail || kind });
-  };
-  const visit = (value, path = []) => {
-    if (!value || out.length >= 12) return;
-    const pathText = path.join(' ');
-    if (typeof value === 'string') {
-      if (relevantHabitKey(pathText) || /subagent|context|session|workflow|usage came from|usage was at/i.test(value)) {
-        add(value, textPercent(value), habitKind(value, pathText));
-      }
-      return;
-    }
-    if (Array.isArray(value)) {
-      value.forEach((item, i) => visit(item, path.concat(String(i))));
-      return;
-    }
-    if (typeof value !== 'object') return;
-
-    const entries = Object.entries(value);
-    const textEntry = entries.find(([k, v]) => typeof v === 'string' && /message|description|text|label|title|name|insight|summary/i.test(k));
-    const pctEntry = entries.find(([k, v]) => typeof v === 'number' && /percent|percentage|share|ratio|fraction|utilization/i.test(k));
-    const relevant = entries.some(([k]) => relevantHabitKey(k)) || relevantHabitKey(pathText);
-    if (relevant && (textEntry || pctEntry)) {
-      const label = textEntry ? textEntry[1] : prettifyKey(path[path.length - 1] || 'usage_pattern');
-      const pct = pctEntry ? normalizeHabitPct(pctEntry[1]) : textPercent(label);
-      add(label, pct, habitKind(label, pathText));
-    }
-    for (const [k, v] of entries) {
-      if (k === 'limits' || k === 'spend' || k === 'extra_usage' || k === 'member_dashboard_available') continue;
-      if (typeof v === 'number' && relevantHabitKey(k)) add(prettifyKey(k), normalizeHabitPct(v), habitKind('', k));
-      else visit(v, path.concat(k));
-    }
-  };
-  visit(data);
-  return out;
-}
-
-function pctFromTokenSum(sessions, predicate, total) {
-  const used = sessions.filter(predicate).reduce((sum, s) => sum + (Number(s.totalTokens) || 0), 0);
-  return total > 0 ? (used / total) * 100 : null;
-}
-
-function modelDisplayName(model) {
-  return formatModelName(model);
-}
-
-function sessionHour(session) {
-  const t = Date.parse(session && (session.startedAt || session.updatedAt));
-  if (!Number.isFinite(t)) return null;
-  return new Date(t).getHours();
-}
-
-function collectCodexHabits(codex) {
-  const data = codex && codex.sessions;
-  const sessions = data && Array.isArray(data.sessions) ? data.sessions : [];
-  if (!sessions.length) return [];
-  const total = Number(data.totalTokens) || sessions.reduce((sum, s) => sum + (Number(s.totalTokens) || 0), 0);
-  const input = sessions.reduce((sum, s) => sum + (Number(s.inputTokens) || 0), 0);
-  const cached = sessions.reduce((sum, s) => sum + (Number(s.cachedInputTokens) || 0), 0);
-  const cacheWrite = sessions.reduce((sum, s) => sum + (Number(s.cacheCreationInputTokens) || 0), 0);
-  const totalInput = cacheInputDenominator(input, cached, cacheWrite, total);
-  const output = sessions.reduce((sum, s) => sum + (Number(s.outputTokens) || 0), 0);
-  const reasoning = sessions.reduce((sum, s) => sum + (Number(s.reasoningOutputTokens) || 0), 0);
-  const workflowHits = sessions.reduce((sum, s) => sum + (Number(s.workflowSubagentHits) || 0), 0);
-  const subagentHits = sessions.reduce((sum, s) => sum + (Number(s.subagentHits) || 0), 0);
-  const habits = [
-    {
-      brand: 'codex',
-      label: '超過 150K Token / 上下文的工作階段',
-      pct: pctFromTokenSum(sessions, (s) => Number(s.totalTokens) >= 150000, total),
-      kind: '大型上下文',
-      detail: `${sessions.filter((s) => Number(s.totalTokens) >= 150000).length} / ${sessions.length} 個工作階段`,
-    },
-    {
-      brand: 'codex',
-      label: '快取輸入 Token',
-      pct: totalInput > 0 ? (cached / totalInput) * 100 : null,
-      kind: '快取',
-      detail: `${fmtTokens(cached)} / ${fmtTokens(totalInput)} 輸入 Token`,
-    },
-    {
-      brand: 'codex',
-      label: '推理輸出 Token',
-      pct: output > 0 ? (reasoning / output) * 100 : null,
-      kind: '推理',
-      detail: `${fmtTokens(reasoning)} / ${fmtTokens(output)} 輸出 Token`,
-    },
-  ];
-  if (workflowHits > 0) habits.push({
-    brand: 'codex',
-    label: '提到 workflow-subagent 的工作階段',
-    pct: pctFromTokenSum(sessions, (s) => Number(s.workflowSubagentHits) > 0, total),
-    kind: 'workflow-subagent',
-    detail: `${workflowHits} 次關鍵字命中`,
+function renderDailyBrandHabits(box, brand, localData, emptyText) {
+  const { daily } = localData;
+  const s = sumClaudeDays(daily, currentUsagePeriod());
+  const hasData = Boolean(s.tokens || s.prompts);
+  const summary = hasData ? `${s.sessions.size} 工作階段 · ${fmtTokens(s.tokens)}` : '無紀錄';
+  appendCollapsibleBrand(box, brand, brandName(brand), summary, hasData, (target) => {
+    if (!renderClaudeHabits(target, daily, brand)) appendEmpty(target, emptyText);
   });
-  if (subagentHits > 0) habits.push({
-    brand: 'codex',
-    label: '子代理使用較多的工作階段',
-    pct: pctFromTokenSum(sessions, (s) => Number(s.subagentHits) >= 5, total),
-    kind: '子代理',
-    detail: `${subagentHits} 次關鍵字命中`,
-  });
-  return habits.filter((h) => h.pct == null || h.pct > 0);
-}
-
-function collectUsagePatternHabits(sessions, brand) {
-  sessions = Array.isArray(sessions) ? sessions : [];
-  if (!sessions.length) return [];
-  const total = sessionTotal(sessions, 'totalTokens');
-  const workflowHits = sessionTotal(sessions, 'workflowSubagentHits');
-  const subagentHits = sessionTotal(sessions, 'subagentHits');
-  const expensive = sessions.filter((s) => estimateSessionCost(s, brand) >= 1);
-  const modelRows = new Map();
-  for (const s of sessions) {
-    const model = String(s.model || '').trim();
-    if (!model) continue;
-    modelRows.set(model, (modelRows.get(model) || 0) + (Number(s.totalTokens) || 0));
-  }
-  const habits = [...modelRows.entries()]
-    .map(([model, tokens]) => ({
-      brand,
-      label: `${modelDisplayName(model)} 使用比例`,
-      pct: total > 0 ? (tokens / total) * 100 : null,
-      kind: '模型',
-      detail: fmtTokens(tokens),
-    }))
-    .sort((a, b) => (b.pct || 0) - (a.pct || 0))
-    .slice(0, 3);
-  const hourCounts = new Map();
-  for (const s of sessions) {
-    const hour = sessionHour(s);
-    if (hour == null) continue;
-    hourCounts.set(hour, (hourCounts.get(hour) || 0) + 1);
-  }
-  const hourRows = [...hourCounts.entries()].sort((a, b) => b[1] - a[1]);
-  if (hourRows.length) {
-    const [hour, count] = hourRows[0];
-    const hourTotal = hourRows.reduce((sum, row) => sum + row[1], 0);
-    habits.push({
-      brand,
-      label: `${String(hour).padStart(2, '0')}:00 時段最常使用`,
-      pct: hourTotal > 0 ? (count / hourTotal) * 100 : null,
-      kind: '時間',
-      detail: `${count} / ${hourTotal} 個工作階段`,
-    });
-  }
-  habits.push({
-    brand,
-    label: '超過 150K Token / 上下文的工作階段',
-    pct: pctFromTokenSum(sessions, (s) => Number(s.totalTokens) >= 150000, total),
-    kind: '大型上下文',
-    detail: `${sessions.filter((s) => Number(s.totalTokens) >= 150000).length} / ${sessions.length} 個工作階段`,
-  });
-  if (expensive.length) habits.push({
-    brand,
-    label: '預估超過 $1 的工作階段',
-    pct: pctFromTokenSum(sessions, (s) => estimateSessionCost(s, brand) >= 1, total),
-    kind: '成本',
-    detail: `${expensive.length} / ${sessions.length} 個工作階段`,
-  });
-  if (workflowHits > 0) habits.push({
-    brand,
-    label: '提到 workflow-subagent 的工作階段',
-    pct: pctFromTokenSum(sessions, (s) => Number(s.workflowSubagentHits) > 0, total),
-    kind: 'workflow-subagent',
-    detail: `${workflowHits} 次關鍵字命中`,
-  });
-  if (subagentHits > 0) habits.push({
-    brand,
-    label: '子代理使用較多的工作階段',
-    pct: pctFromTokenSum(sessions, (s) => Number(s.subagentHits) >= 5, total),
-    kind: '子代理',
-    detail: `${subagentHits} 次關鍵字命中`,
-  });
-  return habits.filter((h) => h.pct == null || h.pct > 0);
-}
-
-function renderInsightRows(box, habits, brand, emptyText, sessions = []) {
-  appendBrandHeader(box, brand, brand === 'claude' ? 'Claude' : 'Codex');
-  if (sessions.length) renderCostSummary(box, sessions, sessionTotal(sessions, 'totalTokens'), brand);
-  if (!habits.length) {
-    appendEmpty(box, emptyText);
-    return;
-  }
-  const list = document.createElement('div');
-  list.className = 'insight-list';
-  for (const h of habits) {
-    const pct = typeof h.pct === 'number' ? Math.max(0, Math.min(100, h.pct)) : null;
-    const row = document.createElement('div');
-    row.className = `insight-row brand-${brand}`;
-    row.innerHTML =
-      `<div class="insight-top"><span class="insight-name">${escapeHtml(h.label)}</span>` +
-      `<span class="insight-pct">${pct == null ? '--' : formatPct(pct)}</span></div>` +
-      `<div class="insight-bar"><div style="width:${pct == null ? 0 : pct}%"></div></div>` +
-      `<div class="insight-meta"><span>${escapeHtml(h.kind || '')}</span><span>${escapeHtml(h.detail || '')}</span></div>`;
-    list.appendChild(row);
-  }
-  box.appendChild(list);
 }
 
 function renderHabitSections(box) {
@@ -1144,29 +871,9 @@ function renderHabitSections(box) {
     renderTokenCompositionView(box);
     return;
   }
-  const claudeData = lastClaudeLocal && lastClaudeLocal.sessions;
-  const claudeSessions = filterSessionsByPeriod(claudeData && Array.isArray(claudeData.sessions) ? claudeData.sessions : []);
-  const claudeDaily = lastClaudeLocal && lastClaudeLocal.daily;
-  if (claudeDaily) {
-    appendBrandHeader(box, 'claude', 'Claude');
-    if (!renderClaudeHabits(box, claudeDaily)) appendEmpty(box, '這個期間沒有 Claude 使用習慣資料。');
-  } else renderInsightRows(
-    box,
-    collectUsagePatternHabits(claudeSessions, 'claude'),
-    'claude',
-    '這個期間沒有 Claude 使用習慣資料。',
-    claudeSessions,
-  );
-
-  const codexData = lastCodex && lastCodex.sessions;
-  const codexSessions = filterSessionsByPeriod(codexData && Array.isArray(codexData.sessions) ? codexData.sessions : []);
-  renderInsightRows(
-    box,
-    collectUsagePatternHabits(codexSessions, 'codex'),
-    'codex',
-    '這個期間沒有 Codex 使用習慣資料。',
-    codexSessions,
-  );
+  renderDailyBrandHabits(box, 'claude', lastClaudeLocal, '這個期間沒有 Claude 使用習慣資料。');
+  renderDailyBrandHabits(box, 'codex', lastCodexLocal, '這個期間沒有 Codex 使用習慣資料。');
+  renderDailyBrandHabits(box, 'antigravity', lastAntigravityLocal, '這個期間沒有 Antigravity 使用習慣資料。');
 }
 function renderUsageView() {
   const box = $('usage-view');
@@ -1177,9 +884,9 @@ function renderUsageView() {
   box.innerHTML = '';
   appendUsageTabs(box);
   appendUsagePeriodControls(box);
-  if (usageAnalysisSheet === 'habits') renderHabitSections(box);
+  if (!lastClaudeLocal) renderLoadingState(box, '正在讀取本機使用紀錄');
+  else if (usageAnalysisSheet === 'habits') renderHabitSections(box);
   else renderUsageDistribution(box);
-  if (!box.children.length) box.innerHTML = '<div class="insight-empty">目前沒有可顯示的用量分析。</div>';
   if (scroller) scroller.scrollTop = scrollTop;
   animateInlineBars(box, '.session-bar > div, .insight-bar > div');
 }
@@ -1202,10 +909,10 @@ function syncMainViewVisibility() {
   requestResize({ force: changed });
   if (changed) requestResize({ delay: 260, force: true });
 }
-function renderLoadingState(box) {
+function renderLoadingState(box, text = '正在讀取用量限制') {
   const row = document.createElement('div');
   row.className = 'gauge loading-gauge';
-  row.innerHTML = '<div class="loading-state"><span class="spinner"></span><span>正在讀取用量限制</span></div>';
+  row.innerHTML = '<div class="loading-state"><span class="spinner"></span><span>' + escapeHtml(text) + '</span></div>';
   box.appendChild(row);
 }
 
@@ -1231,7 +938,8 @@ function renderGauges() {
         div.className = 'gauge-divider';
         box.appendChild(div);
       }
-      appendBrandHeader(box, g.brand, `${brandName(g.brand)} usage limits`);
+      const meta = g.brand === 'claude' ? planLabel(lastPlan) : '';
+      appendBrandHeader(box, g.brand, `${brandName(g.brand)} usage limits`, meta);
     }
     prevBrand = g.brand;
     const row = document.createElement('div');
@@ -1257,13 +965,14 @@ function renderGauges() {
     const previousPct = previousGaugeWidths.has(motionKey) ? previousGaugeWidths.get(motionKey) : 0;
     row.innerHTML =
       `<div class="gauge-top">` +
-      `<span class="gauge-label">${logo}${g.label}</span>` +
+      `<span class="gauge-label">${logo}${escapeHtml(g.label)}</span>` +
       `<span class="gauge-pct ${pctClass}">${pctText(previousPct, 1)}</span>` +
       `</div>` +
       `<div class="bar"><div class="fill ${fillClass}" style="width:${pctWidth(previousPct)}"></div></div>` +
       ((subLeft || subRight)
-        ? `<div class="gauge-sub"><span>${subLeft}</span><span>${subRight}</span></div>`
+        ? `<div class="gauge-sub"><span>${escapeHtml(subLeft)}</span><span>${escapeHtml(subRight)}</span></div>`
         : '');
+    if (g.brand === 'claude') setTooltip(row, historyTooltip(g.key, lastHistory));
     box.appendChild(row);
     animateWidth(row.querySelector('.fill'), previousPct, g.pct);
     animatePctText(row.querySelector('.gauge-pct'), previousPct, g.pct, 1);
@@ -1282,6 +991,10 @@ function serviceIncidentText() {
   const levels = { minor: '部分服務異常', major: '重大服務中斷', critical: '嚴重服務中斷' };
   const level = levels[s.indicator] || '服務狀態異常';
   return s.description ? `Anthropic ${level}：${s.description}` : `Anthropic ${level}`;
+}
+
+function fmtClock(ms) {
+  return new Date(ms).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
 function renderStatus() {
@@ -1307,12 +1020,15 @@ function renderStatus() {
     dot.classList.add('err');
     const msgs = {
       'no-credentials': '找不到 Claude 憑證（~/.claude/.credentials.json）',
-      auth: 'Token 已過期 — 請開啟 Claude Code 讓它自動更新',
+      auth: '登入憑證已過期，開啟 Claude Code 後會自動更新',
+      relogin: 'Claude 登入已失效，請在 Claude Code 執行 /login',
+      scope: 'Claude 登入缺少用量權限，請在 Claude Code 重新 /login',
       network: '網路連線失敗，將於下次排程重試',
-      'http-429': 'Anthropic 暫時限流，稍後自動重試（Codex 不受影響）',
+      'http-429': `Anthropic 暫時限流，${lastRetryAt ? `${fmtClock(lastRetryAt)} 後` : '稍後'}自動重試`,
     };
     let msg = msgs[lastError] || `更新失敗（${lastError}）`;
     const incident = serviceIncidentText();
+    if (lastFetchedAt && currentGauges.length) msg += `（顯示 ${fmtClock(lastFetchedAt)} 的資料）`;
     if (incident) msg = `${msg}｜${incident}`;
     text.textContent = msg;
     setTooltip(text, incident ? `${incident}（詳見 status.claude.com）` : '');
@@ -1360,8 +1076,8 @@ function setManualRefreshActive(active) {
   renderStatus();
 }
 // 'five_hour' / 'seven_day' for the main rolling-window gauges (Claude and
-// Codex, plus Antigravity pools tagged by antigravity.js), null for everything
-// else (per-model weekly, credits).
+// Codex, plus Antigravity's 5h / weekly pools), null for everything else
+// (per-model weekly, credits).
 function gaugeWindow(g) {
   if (g.window) return g.window;
   const m = /(?:^|_)(five_hour|seven_day)$/.exec(normalizeGaugeKey(g.key));
@@ -1611,8 +1327,12 @@ window.widget.onUsage((payload) => {
   usingCachedUsage = payload.cached === true;
   if ('claudeLocal' in payload) lastClaudeLocal = payload.claudeLocal;
   if ('codex' in payload) lastCodex = payload.codex;
+  if ('codexLocal' in payload) lastCodexLocal = payload.codexLocal;
   if ('antigravity' in payload) lastAntigravity = payload.antigravity;
+  if ('antigravityLocal' in payload) lastAntigravityLocal = payload.antigravityLocal;
   if ('serviceStatus' in payload) lastServiceStatus = payload.serviceStatus;
+  if ('plan' in payload) lastPlan = payload.plan;
+  if (payload.history) lastHistory = payload.history;
   if (payload.ok) {
     lastError = null;
     lastFetchedAt = payload.fetchedAt;
@@ -1621,6 +1341,12 @@ window.widget.onUsage((payload) => {
   } else {
     usingCachedUsage = false;
     lastError = payload.error;
+    // Without a Claude login the other CLIs are the whole widget, not a failure.
+    if (lastError === 'no-credentials' && (payload.codex || payload.antigravity)) {
+      lastError = null;
+      lastFetchedAt = Date.now();
+    }
+    lastRetryAt = payload.retryAt || null;
     if (payload.stale && payload.stale.data && !currentGauges.length) {
       lastData = payload.stale.data;
       currentGauges = normalize(payload.stale.data);

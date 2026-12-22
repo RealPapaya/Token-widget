@@ -15,10 +15,65 @@ Machine-global lessons go to `C:\Users\morris_hsueh\.agents\institution\lessons.
 
 ---
 
+## first-cwd-is-the-project (2026-12-22)
+- Trap: The Claude parser kept the last `cwd` in a transcript, but `cwd` follows every `cd` during the session.
+- Cost: 19 of the last 150 sessions were counted under a subfolder or another project in 各專案用量.
+- Rule: Use the first `cwd`; it matched the `~/.claude/projects` folder in 150 of 150 sessions.
+
+## compare-screenshots-and-innertext-after-removing-css (2026-12-22)
+- Win: Diffing each view's `innerText` before and after a cleanup exposed a deleted `display: flex` that `node --check` and unit tests cannot see.
+- Benefit: The broken row layout was caught before it reached the packaged EXE.
+- Rule: After removing CSS or renderer code, capture every view and diff its text. A scratch wrapper that runs main.js without `--screenshot` must stub `app.setLoginItemSettings`, or it overwrites the autostart entry.
+
+## a-403-is-not-always-a-dead-login (2026-12-22)
+- Trap: Every 401/403 held the token until it changed, so a company proxy block page or a region block counted as an expired login.
+- Cost: Caught in review; on such a machine the gauges would have stayed on "登入已過期" long after the network was fixed.
+- Rule: Hold a token only on an API error about the login itself, and let every hold expire (usage-gate.js, 1 hour).
+
+## never-await-the-transcript-scan-before-sending-gauges (2026-12-22)
+- Trap: `runPoll()` awaited the transcript scan before sending network gauges, and dropped scans over 30 s. A 2.7 GB history needs about 50 s cold.
+- Cost: After every launch the gauges came late and 用量分析 stayed empty until the next poll.
+- Rule: Run the scan beside the network requests, re-publish when it finishes, and keep the parsed form on disk (`transcript-cache.json.gz`, 1.3 s warm). Bump `PARSER_VERSION` in local-usage.js when a parser's output changes.
+
+## claude-model-weekly-limits-live-in-limits-array (2026-12-22)
+- Trap: The Claude usage API reports per-model weekly limits (Fable) only as `limits[]` entries with `kind: "weekly_scoped"`; the top-level `seven_day_*` keys stay null.
+- Cost: A Fable limit at 90% was invisible in the widget, the tray and the notifications.
+- Rule: Normalize payloads in `normalizeClaudeUsage()` (claude-usage.js). When a gauge is missing, look at the raw `usage-cache.json` before assuming the API lacks it.
+
+## price-per-request-with-exact-model-rates (2026-12-22)
+- Trap: Family-level rates priced Fable 5.2 as Sonnet and Opus 5.5 as Opus 4.8, and ignored 1-hour cache writes and long-context tiers.
+- Cost: Every cost figure was wrong.
+- Rule: Price each turn in the scanner through `pricing.js`; unknown models stay unpriced and the UI says so.
+
+## agy-argon-split-pool-requires-cli-usage (2026-11-16)
+- Trap: Direct calls to `v1internal:retrieveUserQuotaSummary` only return `gemini-5h`, `gemini-weekly`, `3p-5h`, and `3p-weekly`, omitting Pro-plan split pools such as `Gemini 4 Argon` (`gemini-argon-wtu-weekly`). Separately, stripping trailing `(...)` in `normalizeAntigravityModel()` before checking `argon` dropped `(Argon)` from `"Orchestrator (Argon)"`, and mapping `argon` to `gemini-3.1-pro` merged Argon token analytics under `Gemini 3.1 Pro`.
+- Cost: Argon weekly quota was invisible in the Antigravity section, and 162M Argon transcript tokens showed up as Gemini 3.1 Pro (or `orchestrator`).
+- Rule: Query `agy usage --output-format json` first (`-p /usage` only for agy 1.1.11-1.5.21; older builds bill it as a prompt) (preserving the prior snapshot on transient CLI failures and falling back to `retrieveUserQuotaSummary` only on `ENOENT`), check `argon` in `normalizeAntigravityModel()` before stripping parentheticals, and map `argon` to `gemini-4-argon` / `'Gemini 4 Argon'`.
+
 ## agy-cli-keeps-quota-in-memory-only (2026-11-29)
 - Trap: 官方 `agy` CLI（1.5.x）不會寫 `~/.antigravity_cockpit/cache`，那是第三方 Cockpit 擴充套件的路徑。agy 的資料在 `~/.gemini/antigravity-cli/`，額度每分鐘從 `daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels` 抓，只存在記憶體。本機 language server（port 在 `cli.log`）要 CSRF token，也只在記憶體。OAuth token 在 Windows 認證管理員 `gemini:antigravity`。
 - Cost: 只裝 CLI 的使用者（含本機）完全看不到 Antigravity gauge。
 - Rule: 不能只靠 Cockpit 快取偵測 Antigravity。要讀 CLI 額度就得用使用者 token 呼叫 fetchAvailableModels；讀認證管理員前必須先取得使用者同意。
+
+## brand-themed-model-and-context-palettes (2026-10-19)
+- Win: Scoping `--model-0` to the brand's primary color (`--codex` blue / `--antigravity` purple) and adjusting one non-clashing secondary slot on `.brand-codex` / `.brand-antigravity` themes both `模型分布` (`.habit-stack` / `.habit-legend`) and `模型成本` (`.insight-row`) without duplicate code. Passing `brand` to `appendHabitContext` with a 5-step monotonic monochrome gradient (`.c0`–`.c4`, 14-17% lightness jump per step) gives each brand its own identity while keeping segments crisp.
+- Benefit: Codex and Antigravity rank-1 models and context bars no longer render in Claude orange, while models remain distinct across all three brands.
+- Rule: For multi-brand analysis views, theme rank-1 items with the brand color while keeping secondary items distinct across brands; use monotonic lightness steps for single-hue segment bars.
+
+## codex-rollout-daily-habits-and-prompt-events (2026-10-19)
+- Trap: Older Codex rollouts log user prompts as `event_msg` (`payload.type === 'user_message'`), whereas newer rollouts (2026-10+) log them as `event_msg` (`payload.type === 'item_completed'` with `item.type === 'UserMessage'`); `response_item` (`role: "user"`) also includes injected `<environment_context>`, `<recommended_plugins>`, and `AGENTS.md` blocks. In addition, `token_count` `total_token_usage` is cumulative (`cached_input_tokens` ⊂ `input_tokens`) but can repeat identical totals or reset mid-file after compaction/resume.
+- Cost: Reading only `user_message` missed 2026-10+ prompts, reading `response_item` (`role: "user"`) counted system injections as prompts, and converting `inputTokens` to disjoint `freshInput` without unifying `estimateSessionCost` / `tokenParts` would double-subtract `cachedInputTokens`.
+- Rule: For Codex rollouts, extract prompts from `event_msg` (`user_message` + `item_completed:UserMessage`), pre-filter out `function_call_output` / `custom_tool_call_output` before `JSON.parse`, skip `token_count` when `total_tokens === prevTotal` and fall back to `last_token_usage` when `total_tokens < prevTotal`, and route all three brands through the same disjoint `[freshInput, cachedRead, cacheWrite, output, reasoning]` `modelUsage` pipeline.
+
+## agy-transcript-summaries-and-turn-work-time (2026-10-19)
+- Trap: Antigravity (`~/.gemini/antigravity-cli` and `~/.gemini/antigravity`) stores `cwd`, `parentId` (`2.17.5`), and `rootId` (`2.17.6`) in `jetbox_summaries_proto.pb` / `agyhub_summaries_proto.pb`, logs `Model Selection` changes inside `USER_INPUT` text (now splits `Gemini 4 Argon` to `gemini-4-argon`; `Gemini 3.8 Flash` = `Gemini 3 Flash`), omits `input_tokens` on pre-2026-10-15 turns, and does not write `turn_duration` events. Updating `turnEndMs` before flushing on the next `USER_EXPLICIT` prompt counts multi-day idle gaps between prompts as active execution time.
+- Cost: Subagents would appear as separate sessions without `.pb` parent folding, pre-2026-10-15 tool calls were skipped by the `totalTokens <= 0` guard, and `執行時間` showed 74 hours instead of 4.0 hours.
+- Rule: Fold subagent transcripts via `.pb` (`2.17.6` / `2.17.5`) + `invoke_subagent` output, record `day.tools` before the `u.totalTokens <= 0` guard in `claudeDailyHabits`, and flush turn work duration before updating `turnStartMs`/`turnEndMs` on `USER_EXPLICIT` prompts while capping intra-turn step gaps at 15 minutes.
+
+## agy-live-quota-via-keyring-and-quota-summary (2026-10-19)
+- Trap: `~/.antigravity_cockpit/cache` is written by the IDE extension `jlcodes.antigravity-cockpit`, not by the `agy` CLI. `agy` keeps quota in memory only, does not pass `ANTIGRAVITY_LS_ADDRESS` / `ANTIGRAVITY_CSRF_TOKEN` to `hooks.json` subprocesses, and `fetchAvailableModels` merges Gemini Pro into the 5-hour Flash pool while omitting `remainingFraction` when 0 (100% used).
+- Cost: CLI-only users saw a 155-day-old IDE cache, and naive `fetchAvailableModels` calls hid exhausted Claude quotas and the Gemini weekly limit.
+- Rule: Read agy's OAuth token read-only from Windows Credential Manager (`gemini:antigravity`) and call `v1internal:retrieveUserQuotaSummary` with `User-Agent: antigravity/<ver> windows/amd64` to get the 4 true buckets (`3p-5h`, `3p-weekly`, `gemini-5h`, `gemini-weekly`), treating omitted `remainingFraction` as `0`.
 
 ## fixed-tooltip-shrinks-near-the-right-edge (2026-10-15)
 - Trap: A `position: fixed` tooltip shrinks to fit the space between its `left` and the viewport's right edge. `transform: translate(-50%/-100%)` moves it afterward but does not give back the width. The clamp in `positionTooltip()` then measures the already-squeezed box.
@@ -183,3 +238,13 @@ Machine-global lessons go to `C:\Users\morris_hsueh\.agents\institution\lessons.
 - Trap: electron-builder rejects a ranged Electron devDependency such as `^33.0.0` when computing the packaged Electron version.
 - Cost: `npm run dist:win` fails before producing the portable EXE.
 - Rule: Keep `package.json` and `package-lock.json` pinned to the installed Electron version used for packaging.
+
+## release-copy-leaves-extracted-child-running (2026-11-09)
+- Trap: `scripts/copy-release-exe.js` stops only the portable wrapper `usage widget.exe`; the extracted runtime `%TEMP%\<random>\Claude Usage Widget.exe` from the old build keeps running and holds the single-instance lock.
+- Cost: Relaunching via `start-widget.vbs` after `npm run dist:win` silently keeps the OLD build on screen.
+- Rule: After a rebuild, check `Get-CimInstance Win32_Process -Filter "Name='Claude Usage Widget.exe'"` for processes under an old Temp dir; stop them before relaunching.
+
+## smoke-test-fresh-userdata-needs-cache (2026-11-11)
+- Trap: `npx electron . --user-data-dir=<scratch> --screenshot` with an empty user-data dir captures only the 「正在讀取用量限制」 loading state — the 5s capture fires before the first API poll returns.
+- Cost: One wasted smoke-test run; the screenshot looked like a broken render.
+- Rule: Copy `%APPDATA%\claude-usage-widget\usage-cache.json` (and `settings.json`) into the scratch user-data dir first so the cached first paint shows real gauges.

@@ -1,159 +1,10 @@
 'use strict';
-
-// ---------- Antigravity (Google) usage ----------
-// Antigravity is a VS Code fork, so its synced account state lives in the
-// standard globalStorage key/value DB (%APPDATA%/Antigravity/User/
-// globalStorage/state.vscdb) under `antigravityUnifiedStateSync.*` keys. The
-// values are base64-encoded protobuf, so reading usage means two decoders:
-// a read-only SQLite b-tree walk and a protobuf field walk.
-//
-// Both are hand-rolled on purpose. The widget ships as a portable exe with no
-// native modules, and Electron 33's Node 20 has no built-in sqlite, so pulling
-// in better-sqlite3 would mean an electron-rebuild step and a per-arch binary
-// for one small read. The DB is only ever opened read-only; we never write.
+// Antigravity (Google) quota from the agy CLI or the IDE Cockpit cache, plus the
+// protobuf walker local-usage.js uses on Antigravity's summary files.
 
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-
-const AG_STATE_DB = path.join(
-  process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'),
-  'Antigravity', 'User', 'globalStorage', 'state.vscdb'
-);
-
-// ---------- minimal read-only SQLite reader ----------
-// Supports exactly what state.vscdb needs: table b-trees, overflow chains, and
-// the serial types VS Code stores (NULL / int / float / text / blob). Index
-// b-trees are skipped; we only ever scan a table by its root page.
-
-// SQLite varint: up to 9 bytes, 7 bits each, big-endian. Returns [value, size].
-function readVarint(buf, off) {
-  let v = 0;
-  for (let i = 0; i < 8; i++) {
-    const b = buf[off + i];
-    if (b === undefined) return [v, i];
-    if (i === 8) break;
-    v = v * 128 + (b & 0x7f);
-    if (!(b & 0x80)) return [v, i + 1];
-  }
-  // 9th byte contributes all 8 bits. Values this large never appear in the
-  // fields we read (record sizes, serial types), so precision loss is moot.
-  return [v * 256 + buf[off + 8], 9];
-}
-
-// Byte length of a record column given its serial type.
-function serialSize(t) {
-  if (t < 5) return [0, 1, 2, 3, 4][t];
-  if (t === 5) return 6;
-  if (t === 6 || t === 7) return 8;
-  if (t === 8 || t === 9) return 0;
-  return (t - 12) >> 1;   // 12+ = blob (even) / text (odd)
-}
-
-function decodeColumn(buf, off, t) {
-  if (t === 0) return null;
-  if (t === 8) return 0;
-  if (t === 9) return 1;
-  if (t === 7) return buf.readDoubleBE(off);
-  if (t <= 6) {
-    const n = serialSize(t);
-    let v = buf[off] & 0x80 ? -1 : 0;      // sign-extend: these ints are signed
-    for (let i = 0; i < n; i++) v = v * 256 + buf[off + i];
-    return v;
-  }
-  const n = serialSize(t);
-  const raw = buf.subarray(off, off + n);
-  return t & 1 ? raw.toString('utf8') : Buffer.from(raw);
-}
-
-// Reassemble a cell payload, following the overflow page chain if the record
-// is larger than fits on one page.
-function readPayload(db, pageSize, off, payloadSize) {
-  const usable = pageSize;               // reserved-space byte is 0 in this DB
-  const maxLocal = usable - 35;
-  if (payloadSize <= maxLocal) return db.subarray(off, off + payloadSize);
-
-  const minLocal = Math.floor(((usable - 12) * 32) / 255) - 23;
-  const k = minLocal + ((payloadSize - minLocal) % (usable - 4));
-  const local = k <= maxLocal ? k : minLocal;
-
-  const parts = [db.subarray(off, off + local)];
-  let next = db.readUInt32BE(off + local);
-  let left = payloadSize - local;
-  while (next > 0 && left > 0) {
-    const p = (next - 1) * pageSize;
-    if (p + pageSize > db.length) break;
-    const chunk = Math.min(left, usable - 4);
-    parts.push(db.subarray(p + 4, p + 4 + chunk));
-    left -= chunk;
-    next = db.readUInt32BE(p);
-  }
-  return Buffer.concat(parts);
-}
-
-// Walk a table b-tree from `pageNum`, calling cb(columns) for each row.
-function walkTable(db, pageSize, pageNum, cb, seen) {
-  seen = seen || new Set();
-  if (seen.has(pageNum) || pageNum < 1) return;   // guard against cycles
-  seen.add(pageNum);
-
-  const base = (pageNum - 1) * pageSize;
-  if (base + pageSize > db.length) return;
-  const hdr = base + (pageNum === 1 ? 100 : 0);
-  const type = db[hdr];
-  if (type !== 0x0d && type !== 0x05) return;     // table leaf / table interior
-
-  const cellCount = db.readUInt16BE(hdr + 3);
-  const ptrArray = hdr + (type === 0x05 ? 12 : 8);
-
-  for (let i = 0; i < cellCount; i++) {
-    const cellOff = base + db.readUInt16BE(ptrArray + i * 2);
-    if (type === 0x05) {
-      walkTable(db, pageSize, db.readUInt32BE(cellOff), cb, seen);
-      continue;
-    }
-    let o = cellOff;
-    const [payloadSize, n1] = readVarint(db, o); o += n1;
-    const [, n2] = readVarint(db, o); o += n2;          // rowid, unused
-    const rec = readPayload(db, pageSize, o, payloadSize);
-
-    const [hdrSize, n3] = readVarint(rec, 0);
-    const types = [];
-    let h = n3;
-    while (h < hdrSize) {
-      const [t, n] = readVarint(rec, h);
-      types.push(t); h += n;
-    }
-    let body = hdrSize;
-    const cols = types.map((t) => {
-      const v = decodeColumn(rec, body, t);
-      body += serialSize(t);
-      return v;
-    });
-    cb(cols);
-  }
-
-  if (type === 0x05) walkTable(db, pageSize, db.readUInt32BE(hdr + 8), cb, seen);
-}
-
-// Read `tableName` out of a SQLite file. Returns an array of column arrays.
-function readSqliteTable(dbPath, tableName) {
-  const db = fs.readFileSync(dbPath);
-  if (db.length < 100 || db.toString('latin1', 0, 15) !== 'SQLite format 3') return [];
-  let pageSize = db.readUInt16BE(16);
-  if (pageSize === 1) pageSize = 65536;
-
-  let root = 0;
-  // sqlite_master always lives on page 1: (type, name, tbl_name, rootpage, sql)
-  walkTable(db, pageSize, 1, (c) => {
-    if (c[0] === 'table' && c[1] === tableName) root = c[3];
-  });
-  if (!root) return [];
-
-  const rows = [];
-  walkTable(db, pageSize, root, (c) => rows.push(c));
-  return rows;
-}
 
 // ---------- minimal protobuf walker ----------
 // We have no .proto for Antigravity's messages, so decode structurally and
@@ -227,44 +78,10 @@ function decodeProto(buf, prefix, depth) {
   return out;
 }
 
-// ---------- Antigravity state access ----------
-
-// Read the named `antigravityUnifiedStateSync.*` keys out of the state DB.
-// Values are stored base64-encoded; returns a { key: Buffer } map of the
-// decoded protobuf bytes, skipping keys that are absent or empty.
-function readStateBlobs(keys, dbPath = AG_STATE_DB) {
-  const want = new Set(keys);
-  const out = {};
-  let rows;
-  try {
-    rows = readSqliteTable(dbPath, 'ItemTable');
-  } catch {
-    return out;
-  }
-  for (const [key, value] of rows) {
-    if (!want.has(key) || value == null || value === '') continue;
-    const text = Buffer.isBuffer(value) ? value.toString('utf8') : String(value);
-    try {
-      const buf = Buffer.from(text, 'base64');
-      if (buf.length) out[key] = buf;
-    } catch {}
-  }
-  return out;
-}
-
-// Several sync keys wrap their real payload: { 1: <sentinel name>, 2: <base64> }.
-// Unwrap to the inner message when that shape is present.
-function unwrapSentinel(buf) {
-  const fields = decodeProto(buf);
-  const inner = fields.filter((f) => f.type === 'string' && f.value.length > 200);
-  if (!inner.length) return buf;
-  const decoded = Buffer.from(inner[inner.length - 1].value, 'base64');
-  return decoded.length ? decoded : buf;
-}
-
-// ---------- Antigravity CLI (agy / cockpit) usage ----------
+// ---------- Antigravity Cockpit (IDE extension) cache ----------
 // The IDE's state.vscdb only carries credit sentinels, not per-model quota, so
-// the usable numbers come from the CLI's cockpit cache. Both files there are
+// the usable numbers come from the Cockpit extension's cache (written only
+// while the IDE runs; the agy CLI never writes here). Both files there are
 // plain JSON, no SQLite or protobuf needed:
 //   quota_history/<hash>.json                 -> per-model % history + resetTime
 //   quota_api_v1_plugin/authorized/<hash>.json -> per-model quotaInfo snapshot
@@ -347,286 +164,339 @@ function modelsFromAuthorized(auth) {
   return out;
 }
 
-const AG_MODEL_ORDER = ['claude-4-5', 'g3-pro', 'g3-flash', 'g3-image', 'claude', 'claude-weekly', 'gemini', 'gemini-weekly', 'gpt-oss', 'gpt-oss-weekly'];
+const AG_MODEL_ORDER = [
+  'claude-5h', 'claude-weekly', 'gemini-5h', 'gemini-weekly', 'argon-5h', 'argon-weekly',
+  'claude', 'gemini-pro', 'gemini-flash', 'gemini-image',
+  'claude-4-5', 'g3-pro', 'g3-flash', 'g3-image',
+];
 
-// ---------- Antigravity CLI (agy) live quota ----------
-// The official `agy` CLI keeps quota in memory only: it polls Google's
-// fetchAvailableModels about once a minute and never writes the result to
-// disk. Its local language server needs a CSRF token that also lives only in
-// memory. So the one reliable source is the same API, called with agy's own
-// OAuth token from Windows Credential Manager (target `gemini:antigravity`).
-// The token is sent only to Google's cloudcode-pa endpoints.
-const AG_CLI_DIR = path.join(os.homedir(), '.gemini', 'antigravity-cli');
-const AG_CLI_EXE = path.join(
-  process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
-  'agy', 'bin', 'agy.exe'
-);
-const AG_CRED_TARGET = 'gemini:antigravity';
-// agy itself talks to the daily host; the prod host is a fallback.
-const AG_QUOTA_HOSTS = ['daily-cloudcode-pa.googleapis.com', 'cloudcode-pa.googleapis.com'];
-const AG_FIVE_HOUR_MAX_MS = 5.5 * 60 * 60 * 1000;   // half an hour of clock slack
-const AG_USER_AGENT = `antigravity/1.5.20 ${process.platform === 'win32' ? 'windows' : process.platform}/amd64`;
+// ---------- agy CLI live quota ----------
+// The cockpit cache above is written by the IDE's Cockpit extension, not by
+// the agy CLI, so it goes stale for CLI-only users. agy keeps quota in
+// memory and its local server needs a CSRF token only its own children get
+// (hooks don't), so refresh first via `agy usage --output-format json`
+// (which also includes plan-split groups such as Gemini 4 Argon and refreshes
+// expired OAuth tokens), falling back to Google's quota endpoint directly with
+// agy's read-only keyring token when the CLI binary is unavailable.
+const AG_AGY_SNAPSHOT = path.join(os.homedir(), '.usage-widget', 'agy-quota.json');
+const AGY_KEYRING_TARGET = 'gemini:antigravity';
+const AGY_QUOTA_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary';
+// The endpoint answers 403 to requests that don't identify as Antigravity.
+const AGY_USER_AGENT = 'antigravity/99.0.0 windows/amd64';
 
-const CRED_READ_PS = `
-$ErrorActionPreference = 'Stop'
-Add-Type -TypeDefinition @'
-using System; using System.Runtime.InteropServices;
-public static class AgCred {
-  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
-  public struct CREDENTIAL { public int Flags; public int Type; public string TargetName; public string Comment; public long LastWritten; public int CredentialBlobSize; public IntPtr CredentialBlob; public int Persist; public int AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName; }
-  [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)] public static extern bool CredReadW(string t, int type, int flags, out IntPtr c);
-  [DllImport("advapi32.dll")] public static extern void CredFree(IntPtr c);
-  public static string Read(string t){ IntPtr p; if(!CredReadW(t,1,0,out p)) return ""; var c=(CREDENTIAL)Marshal.PtrToStructure(p,typeof(CREDENTIAL)); var b=new byte[c.CredentialBlobSize]; Marshal.Copy(c.CredentialBlob,b,0,b.Length); CredFree(p); return Convert.ToBase64String(b); }
+const AGY_BUCKET_LABELS = {
+  '3p-5h':                   { id: 'claude-5h',     label: 'Claude 5 小時' },
+  '3p-weekly':               { id: 'claude-weekly', label: 'Claude 7 天' },
+  'gemini-5h':               { id: 'gemini-5h',     label: 'Gemini 5 小時' },
+  'gemini-weekly':           { id: 'gemini-weekly', label: 'Gemini 7 天' },
+  'gemini-argon-wtu-5h':     { id: 'argon-5h',      label: 'Argon 5 小時' },
+  'gemini-argon-wtu-weekly': { id: 'argon-weekly',  label: 'Argon 7 天' },
+};
+
+function mapAgyBucket(m) {
+  if (Object.hasOwn(AGY_BUCKET_LABELS, m.modelId)) return AGY_BUCKET_LABELS[m.modelId];
+  if (/argon/i.test(m.modelId)) {
+    if (/5h/i.test(m.modelId)) return { id: 'argon-5h', label: 'Argon 5 小時' };
+    if (/weekly/i.test(m.modelId)) return { id: 'argon-weekly', label: 'Argon 7 天' };
+  }
+  return { id: m.modelId, label: m.label || m.modelId };
 }
-'@
-[Console]::Out.Write([AgCred]::Read('${AG_CRED_TARGET}'))
+
+function modelsFromAgySnapshot(snap) {
+  if (!snap || !Array.isArray(snap.models)) return [];
+  const out = [];
+  for (const m of snap.models) {
+    if (!m || typeof m.remainingFraction !== 'number') continue;
+    const mapped = mapAgyBucket(m);
+    const resetMs = m.resetTime ? Date.parse(m.resetTime) : null;
+    out.push({
+      id: mapped.id,
+      label: mapped.label,
+      ...normalizeWindow(Math.max(0, Math.min(100, (1 - m.remainingFraction) * 100)),
+        Number.isFinite(resetMs) ? resetMs : null),
+    });
+  }
+  return out;
+}
+
+function readAgySnapshot(file = AG_AGY_SNAPSHOT) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+}
+
+// Read agy's access token out of Windows Credential Manager. Node has no
+// CredRead binding and the widget ships without native modules, so a short
+// PowerShell P/Invoke does it; it prints only the access token and expiry.
+const CRED_READ_PS = `
+$ErrorActionPreference='Stop'
+Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices;
+public static class AgyCred {
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+  struct C { public int F; public int T; public string N; public string Cm; public long W;
+    public int Sz; public IntPtr B; public int P; public int Ac; public IntPtr A; public string Al; public string U; }
+  [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+  static extern bool CredRead(string t, int ty, int f, out IntPtr c);
+  [DllImport("advapi32.dll")] static extern void CredFree(IntPtr c);
+  public static byte[] Read(string t) {
+    IntPtr p; if (!CredRead(t, 1, 0, out p)) return null;
+    try { var c = (C)Marshal.PtrToStructure(p, typeof(C)); var b = new byte[c.Sz];
+      Marshal.Copy(c.B, b, 0, b.Length); return b; } finally { CredFree(p); }
+  }
+}
+"@
+$b = [AgyCred]::Read('${AGY_KEYRING_TARGET}')
+if (-not $b) { exit 2 }
+$j = [Text.Encoding]::UTF8.GetString($b) | ConvertFrom-Json
+[Console]::Out.Write((@{ accessToken = $j.token.access_token; expiry = $j.token.expiry } | ConvertTo-Json -Compress))
 `;
 
-// Read agy's OAuth token. Resolves { accessToken, expiresAt } or null.
-// Windows only; other platforms keep it in their own keychain.
-function readCliToken() {
+function readAgyToken() {
   if (process.platform !== 'win32') return Promise.resolve(null);
   const { execFile } = require('child_process');
   const encoded = Buffer.from(CRED_READ_PS, 'utf16le').toString('base64');
   return new Promise((resolve) => {
     execFile('powershell.exe',
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
-      { windowsHide: true, timeout: 15000, maxBuffer: 1024 * 1024 },
+      { windowsHide: true, timeout: 20000 },
       (err, stdout) => {
-        if (err || !stdout) return resolve(null);
+        if (err) return resolve(null);
         try {
-          const j = JSON.parse(Buffer.from(String(stdout).trim(), 'base64').toString('utf8'));
-          const tok = j.token || j;
-          if (!tok.access_token) return resolve(null);
-          const exp = Date.parse(tok.expiry);
-          resolve({ accessToken: tok.access_token, expiresAt: Number.isFinite(exp) ? exp : 0 });
+          const t = JSON.parse(stdout);
+          const expiresAt = Date.parse(t.expiry);
+          resolve(t.accessToken ? { accessToken: t.accessToken, expiresAt: Number.isFinite(expiresAt) ? expiresAt : 0 } : null);
         } catch { resolve(null); }
       });
   });
 }
 
-let cachedToken = null;
-// Reuse the token until it is about to expire. agy refreshes the stored token
-// while it runs, so an expired one is re-read before giving up.
-async function cliToken() {
-  if (cachedToken && cachedToken.expiresAt - Date.now() > 60 * 1000) return cachedToken;
-  cachedToken = await readCliToken();
-  return cachedToken;
-}
-
-const AG_PROVIDER_LABELS = {
-  MODEL_PROVIDER_ANTHROPIC: ['claude', 'Claude'],
-  MODEL_PROVIDER_GOOGLE: ['gemini', 'Gemini'],
-  MODEL_PROVIDER_OPENAI: ['gpt-oss', 'GPT-OSS'],
-};
-
-function providerOf(id, m) {
-  const known = AG_PROVIDER_LABELS[m.modelProvider];
-  if (known) return known;
-  if (/claude/i.test(id)) return AG_PROVIDER_LABELS.MODEL_PROVIDER_ANTHROPIC;
-  if (/gemini/i.test(id)) return AG_PROVIDER_LABELS.MODEL_PROVIDER_GOOGLE;
-  if (/gpt/i.test(id)) return AG_PROVIDER_LABELS.MODEL_PROVIDER_OPENAI;
-  return null;
-}
-
-// fetchAvailableModels lists ~20 models, but they draw from a few shared
-// pools (all Claude models share one, all Gemini text models another). Group
-// models with the same provider + remaining fraction + reset time into one
-// gauge so the list shows pools, not every model variant. Internal models
-// (tab completion, `chat_*`) have no displayName and are skipped.
-function modelsFromAvailable(json) {
-  const models = json && json.models;
-  if (!models || typeof models !== 'object') return [];
-  const pools = new Map();
-  for (const [id, m] of Object.entries(models)) {
-    const q = m && m.quotaInfo;
-    if (!q || typeof q.remainingFraction !== 'number' || !m.displayName || m.isInternal) continue;
-    const prov = providerOf(id, m);
-    if (!prov) continue;
-    const resetMs = q.resetTime ? Date.parse(q.resetTime) : NaN;
-    const poolKey = `${prov[0]}|${q.remainingFraction}|${q.resetTime || ''}`;
-    if (!pools.has(poolKey)) {
-      pools.set(poolKey, { prov, fraction: q.remainingFraction, resetMs, names: [] });
-    }
-    pools.get(poolKey).names.push(m.displayName);
-  }
-  const perProvider = {};
-  for (const p of pools.values()) perProvider[p.prov[0]] = (perProvider[p.prov[0]] || 0) + 1;
-  const seen = {};
-  const out = [];
-  for (const p of pools.values()) {
-    const [pid, plabel] = p.prov;
-    seen[pid] = (seen[pid] || 0) + 1;
-    const multi = perProvider[pid] > 1;
-    // A provider split across pools gets the shortest model name as a hint.
-    const hint = multi ? p.names.slice().sort((a, b) => a.length - b.length)[0] : '';
-    // Antigravity pools are rolling 5-hour windows: an unused pool resets
-    // exactly 5h from now, a used one 5h after its first request. A reset
-    // further out is some other limit, so it is left untagged.
-    const fiveHour = Number.isFinite(p.resetMs) && p.resetMs - Date.now() <= AG_FIVE_HOUR_MAX_MS;
-    const base = hint ? `${plabel} · ${hint}` : plabel;
-    out.push({
-      id: multi && seen[pid] > 1 ? `${pid}-${seen[pid]}` : pid,
-      label: fiveHour ? `${base}（5 小時）` : base,
-      window: fiveHour ? 'five_hour' : null,
-      ...normalizeWindow(Math.max(0, Math.min(100, (1 - p.fraction) * 100)),
-        Number.isFinite(p.resetMs) ? p.resetMs : null),
+function postJson(url, token, body) {
+  const https = require('https');
+  return new Promise((resolve) => {
+    const data = JSON.stringify(body);
+    const req = https.request(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(data),
+        'User-Agent': AGY_USER_AGENT,
+      },
+      timeout: 15000,
+    }, (res) => {
+      let text = '';
+      res.setEncoding('utf8');
+      res.on('data', (c) => { text += c; });
+      res.on('end', () => {
+        let json = null;
+        try { json = JSON.parse(text); } catch {}
+        resolve({ status: res.statusCode, json });
+      });
     });
+    req.on('timeout', () => req.destroy());
+    req.on('error', () => resolve({ status: 0, json: null }));
+    req.end(data);
+  });
+}
+
+// Cached in memory so PowerShell runs about once per agy token refresh
+// (hourly), not on every poll.
+const TOKEN_SKEW_MS = 60 * 1000;
+const TOKEN_RETRY_MS = 10 * 60 * 1000;
+
+// After a read without a usable token, or a refused one, the keyring is left
+// alone for TOKEN_RETRY_MS unless the user refreshes by hand.
+function createTokenSource(read) {
+  let token = null;
+  let retryAt = 0;
+  const usable = (now) => token && token.expiresAt - TOKEN_SKEW_MS >= now;
+  return {
+    async get(now = Date.now()) {
+      if (usable(now)) return token;
+      if (now < retryAt) return null;
+      token = await read();
+      if (usable(now)) return token;
+      retryAt = now + TOKEN_RETRY_MS;
+      return null;
+    },
+    refused(now = Date.now()) { token = null; retryAt = now + TOKEN_RETRY_MS; },
+    retryNow() { retryAt = 0; },
+  };
+}
+const tokenSource = createTokenSource(readAgyToken);
+
+function resolveAgyBinary() {
+  if (process.platform === 'win32') {
+    const local = path.join(
+      process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
+      'agy', 'bin', 'agy.exe'
+    );
+    try { if (fs.statSync(local).isFile()) return local; } catch {}
+  } else {
+    // Apps started from the Finder do not get the shell's PATH.
+    const dirs = [path.join(os.homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
+    const found = dirs.map((d) => path.join(d, 'agy')).find((p) => fs.existsSync(p));
+    if (found) return found;
+  }
+  return 'agy';
+}
+
+function normalizeQuotaGroups(groups) {
+  if (!Array.isArray(groups)) return [];
+  const out = [];
+  for (const g of groups) {
+    for (const b of (g && Array.isArray(g.buckets) ? g.buckets : [])) {
+      const id = b && (b.bucketId || b.id);
+      if (!id || b.disabled === true) continue;
+      const resetRaw = b.resetTime || b.reset_time;
+      const resetTime = Date.parse(resetRaw) > 0 ? resetRaw : null;
+      // Protobuf JSON omits remainingFraction / remaining_fraction when it equals 0 (100% used).
+      const remRaw = typeof b.remainingFraction === 'number'
+        ? b.remainingFraction
+        : b.remaining_fraction;
+      // An untouched pool has no reset time yet; without a number either, nothing is known.
+      if (typeof remRaw !== 'number' && !resetTime) continue;
+      const rem = typeof remRaw === 'number' ? remRaw : 0;
+      out.push({
+        modelId: id,
+        label: b.displayName || b.name || id,
+        remainingFraction: rem,
+        resetTime,
+      });
+    }
   }
   return out;
 }
 
-function agPost(host, method, accessToken, body) {
-  return fetch(`https://${host}/v1internal:${method}`, {
-    method: 'POST',
-    // Without an Antigravity User-Agent the API answers 403 PERMISSION_DENIED.
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json',
-      'User-Agent': AG_USER_AGENT,
-    },
-    body: JSON.stringify(body || {}),
-    signal: AbortSignal.timeout(15000),
+// `agy usage` never signs in interactively. Before it existed, `-p /usage` was
+// the free equivalent, and before 1.1.11 that text was sent to a model as a
+// billed prompt, so older builds are not asked at all.
+function agyUsageArgs(version) {
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(version || '');
+  if (!m) return null;
+  const v = (Number(m[1]) * 1e6) + (Number(m[2]) * 1e3) + Number(m[3]);
+  if (v >= 1005022) return ['usage', '--output-format', 'json'];
+  if (v >= 1001011) return ['-p', '/usage', '--output-format', 'json', '--log-file', os.devNull];
+  return null;
+}
+
+// Quota groups from agy's stdout, which may carry log lines around the JSON.
+function parseAgyUsage(stdout) {
+  for (const line of String(stdout || '').split('\n')) {
+    if (!line.trim().startsWith('{')) continue;
+    let out;
+    try { out = JSON.parse(line); } catch { continue; }
+    if (out.num_turns > 0 || out.conversation_id) return { billed: true, groups: null };
+    const command = out.command;
+    if (out.status !== 'SUCCESS' || !command || command.name !== 'usage') continue;
+    const groups = normalizeQuotaGroups(command.data && command.data.groups);
+    return { billed: false, groups: groups.length ? groups : null };
+  }
+  return { billed: false, groups: null };
+}
+
+function runAgy(bin, args, timeout) {
+  const { execFile } = require('child_process');
+  return new Promise((resolve) => {
+    execFile(
+      bin,
+      args,
+      {
+        windowsHide: true,
+        timeout,
+        maxBuffer: 1024 * 1024,
+        env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+      },
+      (err, stdout) => resolve({ err, stdout: String(stdout || '') })
+    );
   });
 }
 
-// retrieveUserQuotaSummary groups models that share limits, e.g.
-// "Claude and GPT models" with a `5h` and a `weekly` bucket. It is the only
-// source of the weekly limit. Group ids come from the providers each group
-// names, so "Claude and GPT models" -> 'claude' and covers claude + gpt-oss.
-const AG_WINDOWS = {
-  '5h': { window: 'five_hour', suffix: '', label: '（5 小時）' },
-  weekly: { window: 'seven_day', suffix: '-weekly', label: '（本週）' },
-};
+const AGY_VERSION_TTL_MS = 60 * 60 * 1000;
+let agyVersion = null; // { args, checkedAt }
+let agyRanModelTurn = false;
 
-function summaryGroupInfo(g) {
-  const text = `${g.displayName || ''} ${g.description || ''}`;
-  const covers = [];
-  if (/claude/i.test(text)) covers.push('claude');
-  if (/gemini/i.test(text)) covers.push('gemini');
-  if (/gpt/i.test(text)) covers.push('gpt-oss');
-  if (!covers.length) return null;
-  const id = covers[0];
-  const label = covers.includes('claude') && covers.includes('gpt-oss') ? 'Claude / GPT'
-    : id === 'claude' ? 'Claude' : id === 'gemini' ? 'Gemini' : 'GPT-OSS';
-  return { id, label, covers };
-}
-
-// pools: modelsFromAvailable() output, used for a 5h reset time when the
-// summary bucket has none (the daily host omits resetTime).
-function modelsFromSummary(json, pools) {
-  const out = [];
-  const covered = new Set();
-  for (const g of (json && json.groups) || []) {
-    const info = summaryGroupInfo(g);
-    if (!info) continue;
-    for (const b of g.buckets || []) {
-      const w = AG_WINDOWS[b.window];
-      if (!w || typeof b.remainingFraction !== 'number') continue;
-      let resetMs = b.resetTime ? Date.parse(b.resetTime) : NaN;
-      if (!Number.isFinite(resetMs) && w.window === 'five_hour') {
-        const pool = pools.find((p) => p.id === info.id && p.resetsAt);
-        if (pool) resetMs = Date.parse(pool.resetsAt);
-      }
-      out.push({
-        id: `${info.id}${w.suffix}`,
-        label: `${info.label}${w.label}`,
-        window: w.window,
-        ...normalizeWindow(Math.max(0, Math.min(100, (1 - b.remainingFraction) * 100)),
-          Number.isFinite(resetMs) ? resetMs : null),
-      });
-    }
-    info.covers.forEach((c) => covered.add(c));
+async function fetchQuotaViaAgyCli() {
+  if (agyRanModelTurn) return { unavailable: true, groups: null };
+  const bin = resolveAgyBinary();
+  if (!agyVersion || Date.now() - agyVersion.checkedAt > AGY_VERSION_TTL_MS) {
+    const { err, stdout } = await runAgy(bin, ['--version'], 10000);
+    if (err) return { unavailable: err.code === 'ENOENT', groups: null };
+    agyVersion = { args: agyUsageArgs(stdout), checkedAt: Date.now() };
   }
-  return { models: out, covered };
+  if (!agyVersion.args) return { unavailable: true, groups: null };
+  const { stdout } = await runAgy(bin, agyVersion.args, 30000);
+  const { billed, groups } = parseAgyUsage(stdout);
+  agyRanModelTurn = billed;
+  return { unavailable: billed, groups };
 }
 
-// Live quota for the signed-in agy account. Resolves
-// { models, updatedAt, source: 'cli' } or { error } when it cannot be read.
-// The daily host comes first because that is the one agy uses, and its usage
-// numbers differ from the prod host's.
-let cachedProject = null;
-async function fetchCliUsage() {
-  const tok = await cliToken();
-  if (!tok) return { error: 'no-token' };
-  if (tok.expiresAt && tok.expiresAt <= Date.now()) return { error: 'token-expired' };
-  let lastErr = 'network';
-  for (const host of AG_QUOTA_HOSTS) {
-    try {
-      const res = await agPost(host, 'fetchAvailableModels', tok.accessToken, {});
-      if (res.status === 401) {
-        cachedToken = null;   // force a re-read next poll; agy may have rotated it
-        return { error: 'token-expired' };
-      }
-      if (res.status === 403) cachedToken = null;
-      if (!res.ok) { lastErr = `http-${res.status}`; continue; }
-      const pools = modelsFromAvailable(await res.json());
-      if (!pools.length) { lastErr = 'empty'; continue; }
+// Fetch live agy quota and rewrite the snapshot. Resolves true when a fresh
+// snapshot was written; every failure leaves the previous snapshot in place.
+async function refreshAgyQuota(snapshotFile = AG_AGY_SNAPSHOT) {
+  const cli = await fetchQuotaViaAgyCli();
+  let trimmed = cli.groups;
 
-      // Weekly + 5h limits per group. Best effort: without it the per-model
-      // pools still give the 5h picture.
-      let summary = { models: [], covered: new Set() };
-      try {
-        if (!cachedProject) {
-          const lca = await agPost(host, 'loadCodeAssist', tok.accessToken,
-            { metadata: { ideType: 'ANTIGRAVITY' } });
-          if (lca.ok) cachedProject = (await lca.json()).cloudaicompanionProject || null;
-        }
-        const sr = await agPost(host, 'retrieveUserQuotaSummary', tok.accessToken,
-          cachedProject ? { project: cachedProject } : {});
-        if (sr.ok) summary = modelsFromSummary(await sr.json(), pools);
-      } catch {}
+  if (!trimmed) {
+    if (!cli.unavailable) return false;
+    const agyToken = await tokenSource.get();
+    if (!agyToken) return false;
 
-      const models = summary.models.concat(pools.filter((p) => !summary.covered.has(p.id.replace(/-\d+$/, ''))));
-      models.sort((a, b) => {
-        const ia = AG_MODEL_ORDER.indexOf(a.id), ib = AG_MODEL_ORDER.indexOf(b.id);
-        return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
-      });
-      return { models, updatedAt: Date.now(), source: 'cli' };
-    } catch {
-      lastErr = 'network';
-    }
+    const res = await postJson(AGY_QUOTA_URL, agyToken.accessToken, {});
+    if (res.status === 401) { tokenSource.refused(); return false; }
+    const groups = res.json && res.json.groups;
+    if (res.status !== 200 || !Array.isArray(groups)) return false;
+
+    trimmed = normalizeQuotaGroups(groups);
   }
-  return { error: lastErr };
+  if (!trimmed.length) return false;
+
+  const snap = { updatedAt: Date.now(), email: null, models: trimmed };
+  try {
+    fs.mkdirSync(path.dirname(snapshotFile), { recursive: true });
+    const tmp = `${snapshotFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(snap, null, 2));
+    fs.renameSync(tmp, snapshotFile);   // atomic swap: readers never see half a file
+  } catch { return false; }
+  return true;
 }
 
-// True when the official agy CLI is installed or has run on this machine.
-function hasAgyCli() {
-  for (const p of [AG_CLI_DIR, AG_CLI_EXE]) {
-    try { fs.statSync(p); return true; } catch {}
-  }
-  return false;
-}
-
-// Read the CLI's cached quota. Returns { models, updatedAt, email } or null.
+// Read cached quota from whichever source is newer: the agy live snapshot or
+// the IDE Cockpit cache. Returns { models, updatedAt, email, source } or null.
 // `models` is [{ id, label, pct, resetsAt }] ordered for display.
-function readCliUsage(cacheDir = AG_COCKPIT_CACHE) {
+function readCliUsage(cacheDir = AG_COCKPIT_CACHE, snapshotFile = AG_AGY_SNAPSHOT) {
+  const candidates = [];
+
+  const snap = readAgySnapshot(snapshotFile);
+  const agyModels = modelsFromAgySnapshot(snap);
+  if (agyModels.length) {
+    candidates.push({ models: agyModels, updatedAt: snap.updatedAt || null, email: snap.email || null, source: 'agy' });
+  }
+
   const hist = readNewestJson(path.join(cacheDir, 'quota_history'));
   const auth = readNewestJson(path.join(cacheDir, 'quota_api_v1_plugin', 'authorized'));
   let models = modelsFromHistory(hist);
   if (!models.length) models = modelsFromAuthorized(auth);
-  // Newer model ids (claude-opus-5-5-*, gemini-3.x-*) have no AG_MODEL_LABELS
-  // entry; the payload has the same shape as fetchAvailableModels, so pool them.
-  if (!models.length && auth) models = modelsFromAvailable(auth.payload);
-  if (!models.length) return null;
-  models.sort((a, b) => {
+  if (models.length) {
+    candidates.push({
+      models,
+      updatedAt: Math.max((hist && hist.updatedAt) || 0, (auth && auth.updatedAt) || 0) || null,
+      email: (hist && hist.email) || (auth && auth.email) || null,
+      source: 'cockpit',
+    });
+  }
+
+  if (!candidates.length) return null;
+  const best = candidates.reduce((a, b) => ((b.updatedAt || 0) > (a.updatedAt || 0) ? b : a));
+  best.models.sort((a, b) => {
     const ia = AG_MODEL_ORDER.indexOf(a.id), ib = AG_MODEL_ORDER.indexOf(b.id);
     return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
   });
-  const updatedAt = Math.max(
-    (hist && hist.updatedAt) || 0,
-    (auth && auth.updatedAt) || 0
-  ) || null;
-  return {
-    models,
-    updatedAt,
-    email: (hist && hist.email) || (auth && auth.email) || null,
-  };
+  return best;
 }
 
-// True when the agy CLI is present or a Cockpit quota cache exists.
-function hasAntigravityCli(cacheDir = AG_COCKPIT_CACHE) {
-  if (hasAgyCli()) return true;
+// True when the agy hook or the IDE Cockpit has written a quota cache here.
+function hasAntigravityCli(cacheDir = AG_COCKPIT_CACHE, snapshotFile = AG_AGY_SNAPSHOT) {
+  try { if (fs.statSync(snapshotFile).isFile()) return true; } catch {}
   for (const sub of [['quota_history'], ['quota_api_v1_plugin', 'authorized']]) {
     try {
       if (fs.readdirSync(path.join(cacheDir, ...sub)).some((n) => n.endsWith('.json'))) return true;
@@ -635,21 +505,13 @@ function hasAntigravityCli(cacheDir = AG_COCKPIT_CACHE) {
   return false;
 }
 
-// True when Antigravity is installed with a readable profile on this machine.
-function hasAntigravityState(dbPath = AG_STATE_DB) {
-  try { return fs.statSync(dbPath).isFile(); } catch { return false; }
-}
-
 module.exports = {
-  AG_STATE_DB,
-  AG_COCKPIT_CACHE,
   readCliUsage,
-  fetchCliUsage,
-  modelsFromAvailable,
+  refreshAgyQuota,
   hasAntigravityCli,
-  readSqliteTable,
+  agyUsageArgs,
+  parseAgyUsage,
+  createTokenSource,
+  retryAgyToken: tokenSource.retryNow,
   decodeProto,
-  readStateBlobs,
-  unwrapSentinel,
-  hasAntigravityState,
 };

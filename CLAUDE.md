@@ -5,7 +5,7 @@ Session protocol + project commands: read AGENTS.md in this directory.
 
 ## 專案概述
 
-Windows 桌面小工具（Electron），即時顯示 Claude Code 與 Codex CLI 的 API 用量限制，含進度條、重置倒數、工作階段 Token 分析。
+Windows 桌面小工具（Electron），即時顯示 Claude Code、Codex CLI 與 Antigravity 的用量限制，含進度條、重置倒數、工作階段 Token 分析。
 
 ## 技術棧
 
@@ -13,31 +13,44 @@ Windows 桌面小工具（Electron），即時顯示 Claude Code 與 Codex CLI �
 - **語言**: 純 JavaScript（CommonJS），無 TypeScript、無 Babel、無 bundler
 - **樣式**: Vanilla CSS，深色主題，Claude 品牌色 `#D97757`
 - **依賴**: 僅 `electron`（devDependencies），無其他第三方套件
-- **平台**: 僅 Windows（系統匣、VBS 啟動器、`setLoginItemSettings`）
+- **平台**: 僅 Windows（系統匣、`setLoginItemSettings`）
 
 ## 架構
 
 ```
-main.js          → Electron main process：API 輪詢、設定持久化、系統匣、IPC、通知
+main.js          → Electron main process：輪詢排程、設定持久化、系統匣、IPC、通知
+claude-usage.js  → Claude 登入（憑證檔 / macOS Keychain）與額度 API、錯誤分類
+codex-usage.js   → Codex 即時額度，失敗時退回 rollout 快照
+antigravity.js   → agy CLI 額度與 IDE 快取
+usage-gate.js    → 429 退避、被拒 token 不重送
+net-request.js   → 系統 proxy / HTTPS_PROXY / 直連
+local-usage.js   → worker：掃描三家對話紀錄、去重、計價、磁碟快取
+pricing.js       → 各型號 API 牌價（逐次請求計價）
+usage-history.js → 前幾個 5 小時窗 / 週的最高用量（usage-history.json）
+provider-paths.js → CLAUDE_CONFIG_DIR / CODEX_HOME
+test/            → node --test
 preload.js       → contextBridge，暴露 window.widget API 給 renderer
 renderer/
   index.html     → UI 骨架（展開面板 + 縮小膠囊兩種模式）
-  renderer.js    → 前端邏輯：gauge 渲染、工作階段分析、設定頁
+  renderer.js    → 前端邏輯：gauge 渲染、設定頁、用量分析外框
+  usage-views.js → 用量分布與 Token 組成
+  habits.js      → 使用習慣（模型、上下文、時段、工具）
+  gauge-settings.js → 各 gauge 的顯示開關
+  usage-history.js → gauge 的歷史 tooltip
   style.css      → 全部樣式，CSS custom properties 為色彩系統
 scripts/
   gen-tray-icon.js → 純 Node 產生 32×32 PNG 系統匣圖示（無外部依賴）
 assets/
   tray.png       → 產出的系統匣圖示
-start-widget.vbs → Windows 隱藏啟動器（不顯示終端機視窗）
 ```
 
 ## 資料流
 
-1. **Claude 用量**：讀取 `~/.claude/.credentials.json` OAuth token → `fetch()` 呼叫 `https://api.anthropic.com/api/oauth/usage` → 每 N 分鐘輪詢（預設 3 分）
-2. **Codex 用量**：掃描 `~/.codex/sessions/**/rollout-*.jsonl`，tail-read 最新的 `rate_limits` 快照 → 純本機、不需網路
-3. **Claude 工作階段明細**：掃描 `~/.claude/projects/**/*.jsonl` transcript，累計每個 session 的 token usage
-4. **Claude 使用習慣**：讀取 `~/.claude/stats-cache.json`（modelUsage, hourCounts）
-5. **IPC 通道**：main → renderer：`usage`, `init`, `collapsed-changed`, `settings`；renderer → main：`resize`, `resize-height`, `toggle-collapse`, `refresh`, `open-menu`, `set-setting`, `hide-window`
+1. **Claude 用量**：讀取 `~/.claude/.credentials.json`（macOS 為 Keychain）OAuth token → 呼叫 `https://api.anthropic.com/api/oauth/usage` → 每 N 分鐘輪詢（預設 3 分）；`limits[]` 內的單一模型週限額（如 Fable）會轉成 `seven_day_<model>`
+2. **Codex 用量**：以 `~/.codex/auth.json` 呼叫 `/wham/usage`；失敗時用最新 rollout 的 `rate_limits` 快照並標示「離線快照」
+3. **Claude 工作階段明細**：掃描 `~/.claude/projects/**/*.jsonl` transcript，累計每個 session 的 token usage；解析結果快取於 `%APPDATA%\claude-usage-widget\transcript-cache.json.gz`，解析器輸出有變時要調高 `PARSER_VERSION`
+4. **使用習慣**：三家都由對話紀錄的每日彙總（`daily`）計算，不讀 `stats-cache.json`（該檔會過期）
+5. **IPC 通道**：main → renderer：`usage`, `init`, `collapsed-changed`, `settings`, `refresh-state`；renderer → main：`resize-height`, `toggle-collapse`, `refresh`, `open-menu`, `set-setting`
 
 ## 關鍵慣例
 
@@ -73,8 +86,14 @@ start-widget.vbs → Windows 隱藏啟動器（不顯示終端機視窗）
 ## 常用指令
 
 ```bash
-# 啟動小工具（背景無黑視窗執行，或直接在本機雙擊 start-widget.vbs）
-wscript start-widget.vbs
+# 日常使用：雙擊根目錄的 usage widget.exe（由 npm run dist:win 產生）
+npm run dist:win
+
+# 開發時從原始碼啟動
+npm start
+
+# 單元測試
+npm test
 
 # 語法檢查（無 lint 工具，用 Node --check）
 node --check main.js
@@ -91,6 +110,7 @@ npx electron . --screenshot output.png
 ## 修改注意事項
 
 - **新增 gauge**：若 API 回傳新欄位，只需在 `renderer.js` 的 `LABELS` 物件加入對應 key 即可自動渲染。
+- **新增型號**：在 `pricing.js` 補牌價；未知的 Claude / Codex 型號不計價並在畫面註明。
 - **新增設定項**：需同步修改 `main.js` 的 `DEFAULTS`、`publicSettings()`、`set-setting` IPC handler，以及 `renderer/index.html` 的 settings-view 和 `renderer.js` 的 `syncSettingsControls()`、`TOGGLE_KEYS`。
 - **新增 IPC 通道**：必須在 `preload.js` 的 `contextBridge.exposeInMainWorld` 裡註冊。
 - **修改視窗尺寸邏輯**：注意 `suppressResizePersistence` / `suppressMovePersistence` 機制，避免程式化 resize 被當作使用者操作寫回設定。

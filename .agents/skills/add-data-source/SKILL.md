@@ -5,17 +5,17 @@ description: 新增資料來源到 Claude Usage Widget。當需要讀取新的 C
 
 # 新增資料來源
 
-Widget 目前有三種資料來源模式可參考：
+Widget 目前有三種資料來源模式可參考。大量檔案掃描一律放在 `local-usage.js`（worker thread），不要放進主行程。
 
 | 模式 | 範例 | 特性 |
 |------|------|------|
 | HTTP API 輪詢 | Claude usage API | 需要 token、有網路延遲、需錯誤處理 |
-| 本機檔案掃描 | Codex rollout files | 無網路、tail-read 大檔案、依賴 CLI 產生的檔案 |
-| 本機 JSON 讀取 | Claude stats-cache | 無網路、單一 JSON 檔、簡單 parse |
+| 本機檔案掃描 | Codex rollout files | 無網路、依 mtime + size 快取解析結果、依賴 CLI 產生的檔案 |
+| 執行 CLI 查詢 | `agy usage --output-format json` | 需處理 CLI 不存在、逾時與舊版本 |
 
 ## 本機檔案掃描模式（推薦，參考 Codex）
 
-### main.js
+### local-usage.js
 
 1. **定義路徑常數**
    ```js
@@ -31,37 +31,20 @@ Widget 目前有三種資料來源模式可參考：
        const p = path.join(dir, e.name);
        if (e.isDirectory()) collectNewSourceFiles(p, out);
        else if (e.isFile() && e.name.endsWith('.jsonl')) {
-         try { out.push({ p, mtime: fs.statSync(p).mtimeMs }); } catch {}
+         try { const st = fs.statSync(p); out.push({ p, mtime: st.mtimeMs, size: st.size }); } catch {}
        }
      }
    }
    ```
 
-3. **解析與彙整**：使用 `tailRead()` 讀取檔案尾部（避免載入整個大檔案），解析最新的相關 JSON 行。
+3. **解析與彙整**：輸出與其他品牌相同的 transcript 結構，並以 mtime + size 快取。輸出格式有變時調高 `PARSER_VERSION`。
 
-4. **頂層讀取函式**
-   ```js
-   function readNewSourceUsage() {
-     // ... 回傳結構化的 usage 資料或 null
-   }
-   ```
-
-5. **整合到 `pollNow()`**
-   ```js
-   async function pollNow() {
-     // ...
-     const newSource = readNewSourceUsage();
-     payload.newSource = newSource;
-     // ...
-   }
-   ```
+4. **整合**：在 `scanAll()` 加入 `{ sessions, daily }`，再由 main.js 的 `publishUsage()` 附加到 payload。
 
 ## 工具函式（已有，可直接使用）
 
 - `tailRead(file, maxBytes)` — 讀取檔案最後 N bytes
-- `headRead(file, maxBytes)` — 讀取檔案前 N bytes
 - `num(v)` — 安全的 number 轉換（非 finite 回傳 0）
-- `fmtCompactTokens(n)` — 格式化 token 數量（1.2M, 45.3K）
 - `collectRolloutFiles(dir, out)` — 遞迴收集 rollout-*.jsonl（可作為模板）
 
 ## 偵測可用性
@@ -70,8 +53,9 @@ Widget 目前有三種資料來源模式可參考：
 ```js
 function detectAvailability() {
   return {
-    claudeAvailable: fs.existsSync(CRED_PATH),
+    claudeAvailable: hasClaudeLogin(),
     codexAvailable: hasCodexSessions(),
+    antigravityAvailable: antigravityAvailable(),
     newSourceAvailable: fs.existsSync(NEW_SOURCE_DIR),
   };
 }

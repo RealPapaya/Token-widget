@@ -1,6 +1,6 @@
 # Claude Usage Widget
 
-Windows 桌面小工具，用來顯示 Claude Code / Codex 的用量狀態、倒數時間與簡易告警。
+Windows 桌面小工具，用來顯示 Claude Code / Codex / Antigravity 的用量狀態、倒數時間與簡易告警。
 
 [下載最新版 EXE](https://github.com/RealPapaya/Token-widget/releases/latest/download/usage%20widget.exe) | [查看所有 Releases](https://github.com/RealPapaya/Token-widget/releases) | [GitHub Actions 建置紀錄](https://github.com/RealPapaya/Token-widget/actions)
 
@@ -47,12 +47,6 @@ npm start
 npm run dist:win
 ```
 
-或直接執行：
-
-```powershell
-.\build-portable.bat
-```
-
 建置完成後，根目錄會產生：
 
 ```text
@@ -61,9 +55,12 @@ usage widget.exe
 
 ## 功能摘要
 
-- 讀取本機 Claude / Codex 使用狀態。
-- 顯示 session / weekly 用量與倒數。
-- 可設定顯示項目、寬度、透明度與輪詢間隔。
+- 讀取本機 Claude / Codex / Antigravity 使用狀態；沒有安裝的工具會自動略過。
+- 顯示 session / weekly 用量與倒數，包含單一模型的週限額（例如 Fable）。
+- 依各型號 API 牌價逐次估算費用；沒有牌價的型號會註明未計入。
+- 支援系統 proxy、`HTTPS_PROXY`、`CLAUDE_CONFIG_DIR` 與 `CODEX_HOME`。
+- 登入憑證只讀不寫，只會送往各家官方 API。
+- 可設定顯示項目、面板寬度、金額幣值與輪詢間隔。
 - Windows tray 常駐，適合放在桌面邊緣監看。
 
 ## 設定檔
@@ -79,7 +76,11 @@ usage widget.exe
 ## 專案結構
 
 ```text
-main.js                  Electron main process、資料讀取、視窗與 tray
+main.js                  Electron main process、輪詢、視窗與 tray
+*-usage.js, antigravity.js
+                         各家額度與本機紀錄讀取
+pricing.js               各型號 API 牌價
+test/                    單元測試（npm test）
 preload.js               IPC bridge
 renderer/                Widget UI
 assets/                  圖示資源
