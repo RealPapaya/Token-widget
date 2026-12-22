@@ -1,5 +1,5 @@
 'use strict';
-// Heavy local file scanning (Claude transcripts, Codex rollouts, stats cache).
+// Heavy local file scanning (Claude, Codex and Antigravity transcripts).
 // Runs inside a worker_thread so the Electron main process never blocks on
 // disk I/O + JSON parsing; a blocked main process freezes window painting
 // (spinner "卡死" on machines with large session histories).
@@ -13,7 +13,6 @@ const { CLAUDE_HOME, CODEX_HOME } = require('./provider-paths');
 const { turnCost } = require('./pricing');
 
 const CLAUDE_TRANSCRIPT_DIRS = ['projects', 'transcripts'].map((d) => path.join(CLAUDE_HOME, d));
-const CLAUDE_STATS_PATH = path.join(CLAUDE_HOME, 'stats-cache.json');
 const CODEX_SESSIONS_DIR = path.join(CODEX_HOME, 'sessions');
 const CODEX_ROLLOUT_DIRS = [CODEX_SESSIONS_DIR, path.join(CODEX_HOME, 'archived_sessions')];
 const AG_ROOTS = [
@@ -426,7 +425,7 @@ function parseClaudeTranscript(file) {
     let obj;
     try { obj = JSON.parse(line); } catch { continue; }
     if (obj.sessionId) id = obj.sessionId;
-    if (obj.cwd) cwd = obj.cwd;
+    if (!cwd && obj.cwd) cwd = obj.cwd; // the project folder; a later `cd` must not move the session
     if (obj.timestamp) {
       if (!startedAt) startedAt = obj.timestamp;
       updatedAt = obj.timestamp;
@@ -712,74 +711,6 @@ function claudeDailyHabits(transcripts, brand) {
   }
   for (const [key, set] of sessionSets) days[key].sessions = [...set];
   return days;
-}
-
-function modelDisplayName(model) {
-  return String(model || '').replace(/^claude-/, '').replace(/-/g, ' ');
-}
-
-function readClaudeStatsHabits() {
-  let stats;
-  try { stats = JSON.parse(fs.readFileSync(CLAUDE_STATS_PATH, 'utf8')); } catch { return []; }
-  const habits = [];
-  const models = stats && stats.modelUsage && typeof stats.modelUsage === 'object' ? stats.modelUsage : {};
-  const modelRows = Object.entries(models).map(([model, u]) => {
-    const total = num(u.inputTokens) + num(u.cacheReadInputTokens) + num(u.cacheCreationInputTokens) + num(u.outputTokens);
-    return { model, total };
-  }).filter((row) => row.total > 0).sort((a, b) => b.total - a.total);
-  const modelTotal = modelRows.reduce((sum, row) => sum + row.total, 0);
-  for (const row of modelRows.slice(0, 3)) {
-    habits.push({
-      label: `${modelDisplayName(row.model)} 使用比例`,
-      pct: modelTotal > 0 ? (row.total / modelTotal) * 100 : null,
-      kind: '模型',
-      detail: fmtCompactTokens(row.total),
-    });
-  }
-  const tokenTotals = Object.values(models).reduce((sum, u) => ({
-    input: sum.input + num(u.inputTokens),
-    cached: sum.cached + num(u.cacheReadInputTokens),
-    created: sum.created + num(u.cacheCreationInputTokens),
-    output: sum.output + num(u.outputTokens),
-  }), { input: 0, cached: 0, created: 0, output: 0 });
-  const allTokens = tokenTotals.input + tokenTotals.cached + tokenTotals.created + tokenTotals.output;
-  if (allTokens > 0) {
-    habits.push({
-      label: '快取讀取 Token',
-      pct: (tokenTotals.cached / allTokens) * 100,
-      kind: '快取',
-      detail: `${fmtCompactTokens(tokenTotals.cached)} / ${fmtCompactTokens(allTokens)} Token`,
-    });
-    habits.push({
-      label: '輸出 Token',
-      pct: (tokenTotals.output / allTokens) * 100,
-      kind: '輸出',
-      detail: `${fmtCompactTokens(tokenTotals.output)} / ${fmtCompactTokens(allTokens)} Token`,
-    });
-  }
-  const hours = stats && stats.hourCounts && typeof stats.hourCounts === 'object' ? stats.hourCounts : {};
-  const hourRows = Object.entries(hours)
-    .map(([hour, count]) => ({ hour: Number(hour), count: num(count) }))
-    .filter((row) => row.count > 0)
-    .sort((a, b) => b.count - a.count);
-  const hourTotal = hourRows.reduce((sum, row) => sum + row.count, 0);
-  if (hourRows.length && hourTotal > 0) {
-    const top = hourRows[0];
-    habits.push({
-      label: `${String(top.hour).padStart(2, '0')}:00 時段最常使用`,
-      pct: (top.count / hourTotal) * 100,
-      kind: '時段',
-      detail: `${top.count} / ${hourTotal} 則訊息`,
-    });
-  }
-  return habits;
-}
-
-function fmtCompactTokens(n) {
-  n = Number(n) || 0;
-  if (n >= 1000000) return `${(n / 1000000).toFixed(n >= 10000000 ? 0 : 1)}M`;
-  if (n >= 1000) return `${(n / 1000).toFixed(n >= 100000 ? 0 : 1)}K`;
-  return String(n);
 }
 
 // ---------- Antigravity (Google) transcripts ----------
@@ -1101,7 +1032,7 @@ function latestCodexRateLimits() {
 // Parsing a multi-GB history takes close to a minute, so the parsed form is
 // kept between launches. Entries are checked by mtime + size like the in-memory
 // caches; bump PARSER_VERSION whenever a parser's output changes.
-const PARSER_VERSION = 1;
+const PARSER_VERSION = 2;
 const CACHE_SAVE_INTERVAL_MS = 30 * 60 * 1000;
 const parsedCaches = { claude: claudeTranscriptCache, codex: codexRolloutCache, antigravity: antigravityTranscriptCache };
 let cacheSavedAt = 0;
@@ -1137,7 +1068,6 @@ function scanAll() {
     claudeLocal: {
       sessions: claudeSessionBreakdown(transcripts, 'claude'),
       daily: claudeDailyHabits(transcripts, 'claude'),
-      habits: readClaudeStatsHabits(),
     },
     codexSessions: {
       ...claudeSessionBreakdown(codexTranscripts, 'codex', CODEX_SESSION_BREAKDOWN_LIMIT),

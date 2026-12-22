@@ -20,13 +20,14 @@ description: 修改 Claude Usage Widget 的 UI 元件、樣式、動畫。當需
 | `--warn` | `#F0B429` | 80%+ 警示 |
 | `--crit` | `#E5484D` | 95%+ 危急 |
 | `--codex` | `#4F9CF9` | Codex 品牌色（藍色） |
+| `--antigravity` | `#A78BFA` | Antigravity 品牌色（紫色） |
 
 ### 字型
 `"Segoe UI", system-ui, sans-serif` — 不使用 Google Fonts（本機 widget 不需網路字型）。
 
 ### 圓角
 - 面板：`border-radius: 16px`
-- 膠囊：`border-radius: 999px`
+- 膠囊：`border-radius: 18px`
 - 按鈕：`border-radius: 6px`
 - 進度條：`border-radius: 4px`
 
@@ -39,8 +40,8 @@ description: 修改 Claude Usage Widget 的 UI 元件、樣式、動畫。當需
 - 含 header（標題 + 按鈕）、gauges、settings-view、usage-view、footer
 
 ### 縮小膠囊（`#capsule`）
-- 固定寬 240px、單列圓角膠囊
-- 顯示最高用量的品牌 logo + 進度條 + 百分比 + 倒數
+- 固定寬 240px，每個品牌一列
+- 每列顯示品牌 logo + 進度條 + 百分比；顯示哪個時間窗由 `capsuleWindow` 決定
 - `+` 按鈕展開
 
 ## 互斥 View 切換
@@ -65,7 +66,7 @@ gauges（預設）  ←→  settings-view  ←→  usage-view
 
 ## 動畫
 
-- 進度條寬度：`transition: width 0.6s ease`
+- 進度條寬度：`transition: width var(--motion-med) var(--motion-curve)`，由 `animateWidth()` 批次觸發
 - 危急閃爍：`@keyframes pulse { 50% { opacity: 0.65; } }` + `animation: pulse 1.6s ease-in-out infinite`
 - Hover 效果：`background: var(--bg-inner); color: var(--text);`
 

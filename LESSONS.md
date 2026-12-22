@@ -15,6 +15,16 @@ Machine-global lessons go to `C:\Users\morris_hsueh\.agents\institution\lessons.
 
 ---
 
+## first-cwd-is-the-project (2026-12-22)
+- Trap: The Claude parser kept the last `cwd` in a transcript, but `cwd` follows every `cd` during the session.
+- Cost: 19 of the last 150 sessions were counted under a subfolder or another project in 各專案用量.
+- Rule: Use the first `cwd`; it matched the `~/.claude/projects` folder in 150 of 150 sessions.
+
+## compare-screenshots-and-innertext-after-removing-css (2026-12-22)
+- Win: Diffing each view's `innerText` before and after a cleanup exposed a deleted `display: flex` that `node --check` and unit tests cannot see.
+- Benefit: The broken row layout was caught before it reached the packaged EXE.
+- Rule: After removing CSS or renderer code, capture every view and diff its text. A scratch wrapper that runs main.js without `--screenshot` must stub `app.setLoginItemSettings`, or it overwrites the autostart entry.
+
 ## a-403-is-not-always-a-dead-login (2026-12-22)
 - Trap: Every 401/403 held the token until it changed, so a company proxy block page or a region block counted as an expired login.
 - Cost: Caught in review; on such a machine the gauges would have stayed on "登入已過期" long after the network was fixed.

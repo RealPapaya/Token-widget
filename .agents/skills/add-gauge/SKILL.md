@@ -5,7 +5,7 @@ description: 新增用量 gauge 列到 Claude Usage Widget。當需要新增一�
 
 # 新增 Gauge 列
 
-Widget 的 gauge（用量進度條）分為兩類：Claude（橘色）和 Codex（藍色），各自渲染為帶品牌 logo 的進度條列。
+Widget 的 gauge（用量進度條）分為三類：Claude（橘色）、Codex（藍色）和 Antigravity（紫色），各自渲染為帶品牌 logo 的進度條列。
 
 ## 新增 Claude API gauge（API 自動出現的欄位）
 
@@ -26,14 +26,14 @@ Widget 的 gauge（用量進度條）分為兩類：Claude（橘色）和 Codex�
 以 Codex 為參考模式：
 
 ### main.js（主行程）
-1. 寫一個資料讀取函式（如 `readCodexUsage()`），回傳 `{ fiveHour: { pct, resetsAt }, sevenDay: { pct, resetsAt } }` 結構。
-2. 在 `pollNow()` 呼叫它，附加到 payload：`payload.newSource = readNewSourceUsage();`
+1. 在新的根目錄模組寫資料讀取函式（如 `codex-usage.js` 的 `fetchCodexUsage()`），並把檔名加進 `package.json` 的 `build.files`；回傳 `{ fiveHour: { pct, resetsAt }, sevenDay: { pct, resetsAt } }` 結構。
+2. 在 `runPoll()` 呼叫它並存進 `lastPoll`，再由 `publishUsage()` 附加到 payload
 3. 在 `extractGauges()` 或獨立函式裡產生 `{ key, utilization }` 陣列供通知用。
 4. 更新 `maybeNotify()` 合併新來源的 gauge。
 
 ### renderer/renderer.js（渲染行程）
 1. 建立 `newSourceGauges(data)` 函式，回傳與 `normalize()` 相同結構的 gauge 陣列，設定 `brand: 'newSource'`。
-2. 在 `displayGauges()` 合併。
+2. 在 `providerGauges()` 合併。
 3. 在 `onUsage` callback 存最新資料。
 
 ### renderer/style.css（樣式）

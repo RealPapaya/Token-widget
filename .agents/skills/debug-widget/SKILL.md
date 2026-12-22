@@ -10,14 +10,15 @@ description: 除錯 Claude Usage Widget 的常見問題。當 widget 出現白�
 ### 白畫面 / 無內容
 1. `node --check main.js && node --check renderer/renderer.js && node --check preload.js` — 語法錯誤
 2. 檢查 CSP（`index.html` 的 `<meta>`）是否阻擋了新加入的資源
-3. DevTools：`npx electron . --devtools`（若有加此 flag 的話），或在 main.js 加 `win.webContents.openDevTools()`
+3. DevTools：在 main.js 暫時加 `win.webContents.openDevTools()`
 
 ### API 錯誤
 - `no-credentials`：`~/.claude/.credentials.json` 不存在 → 開一次 Claude Code
-- `auth` / `tokenExpired`：OAuth token 過期 → 開一次 Claude Code 讓它自動 refresh
+- `auth`：OAuth token 過期 → 開一次 Claude Code 讓它自動 refresh
+- `relogin` / `scope`：登入失效或缺少用量權限 → 在 Claude Code 執行 `/login`
 - `network`：無網路或 DNS 問題
-- `http-429`：Anthropic rate limit，widget 下次排程會重試
-- `http-4xx/5xx`：API 端問題，檢查 `USAGE_URL` 是否正確
+- `http-429`：Anthropic rate limit，`usage-gate.js` 會等到 Retry-After（至少 5 分鐘）才重試
+- `http-4xx/5xx`：API 端問題，檢查 `claude-usage.js` 的 `USAGE_URL` 是否正確
 
 ### 視窗位置異常
 - `validatePos()` 檢查儲存的位置是否在螢幕內（多螢幕切換後可能失效）

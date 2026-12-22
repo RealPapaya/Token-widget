@@ -73,3 +73,9 @@ test('the disk cache round-trips and unreadable caches are ignored', () => {
   loadParsedCache(path.join(root, 'missing.gz'));
   assert.deepStrictEqual(scanAll(), before);
 });
+
+test('a session stays in the project it started in', () => {
+  write('claude/projects/c/c.jsonl', [{ ...reply('c', 'm3', 10, '06'), cwd: 'C:/proj' }, { ...reply('c', 'm4', 10, '07'), cwd: 'C:/proj/sub' }]);
+  const session = scanAll().claudeLocal.sessions.sessions.find((s) => s.id === 'c');
+  assert.strictEqual(session.cwd, 'C:/proj');
+});

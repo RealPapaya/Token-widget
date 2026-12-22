@@ -5,7 +5,7 @@ Session protocol + project commands: read AGENTS.md in this directory.
 
 ## 專案概述
 
-Windows 桌面小工具（Electron），即時顯示 Claude Code 與 Codex CLI 的 API 用量限制，含進度條、重置倒數、工作階段 Token 分析。
+Windows 桌面小工具（Electron），即時顯示 Claude Code、Codex CLI 與 Antigravity 的用量限制，含進度條、重置倒數、工作階段 Token 分析。
 
 ## 技術棧
 
@@ -26,12 +26,17 @@ usage-gate.js    → 429 退避、被拒 token 不重送
 net-request.js   → 系統 proxy / HTTPS_PROXY / 直連
 local-usage.js   → worker：掃描三家對話紀錄、去重、計價、磁碟快取
 pricing.js       → 各型號 API 牌價（逐次請求計價）
+usage-history.js → 前幾個 5 小時窗 / 週的最高用量（usage-history.json）
 provider-paths.js → CLAUDE_CONFIG_DIR / CODEX_HOME
 test/            → node --test
 preload.js       → contextBridge，暴露 window.widget API 給 renderer
 renderer/
   index.html     → UI 骨架（展開面板 + 縮小膠囊兩種模式）
-  renderer.js    → 前端邏輯：gauge 渲染、工作階段分析、設定頁
+  renderer.js    → 前端邏輯：gauge 渲染、設定頁、用量分析外框
+  usage-views.js → 用量分布與 Token 組成
+  habits.js      → 使用習慣（模型、上下文、時段、工具）
+  gauge-settings.js → 各 gauge 的顯示開關
+  usage-history.js → gauge 的歷史 tooltip
   style.css      → 全部樣式，CSS custom properties 為色彩系統
 scripts/
   gen-tray-icon.js → 純 Node 產生 32×32 PNG 系統匣圖示（無外部依賴）
@@ -44,8 +49,8 @@ assets/
 1. **Claude 用量**：讀取 `~/.claude/.credentials.json`（macOS 為 Keychain）OAuth token → 呼叫 `https://api.anthropic.com/api/oauth/usage` → 每 N 分鐘輪詢（預設 3 分）；`limits[]` 內的單一模型週限額（如 Fable）會轉成 `seven_day_<model>`
 2. **Codex 用量**：以 `~/.codex/auth.json` 呼叫 `/wham/usage`；失敗時用最新 rollout 的 `rate_limits` 快照並標示「離線快照」
 3. **Claude 工作階段明細**：掃描 `~/.claude/projects/**/*.jsonl` transcript，累計每個 session 的 token usage；解析結果快取於 `%APPDATA%\claude-usage-widget\transcript-cache.json.gz`，解析器輸出有變時要調高 `PARSER_VERSION`
-4. **Claude 使用習慣**：讀取 `~/.claude/stats-cache.json`（modelUsage, hourCounts）
-5. **IPC 通道**：main → renderer：`usage`, `init`, `collapsed-changed`, `settings`；renderer → main：`resize`, `resize-height`, `toggle-collapse`, `refresh`, `open-menu`, `set-setting`, `hide-window`
+4. **使用習慣**：三家都由對話紀錄的每日彙總（`daily`）計算，不讀 `stats-cache.json`（該檔會過期）
+5. **IPC 通道**：main → renderer：`usage`, `init`, `collapsed-changed`, `settings`, `refresh-state`；renderer → main：`resize-height`, `toggle-collapse`, `refresh`, `open-menu`, `set-setting`
 
 ## 關鍵慣例
 

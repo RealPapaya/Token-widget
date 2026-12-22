@@ -96,9 +96,15 @@ function loadSettings() {
 let saveTimer = null;
 function saveSettings() {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    try { fs.writeFileSync(settingsPath(), JSON.stringify(settings, null, 2)); } catch {}
-  }, 300);
+  saveTimer = setTimeout(flushSettings, 300);
+}
+// Writes only when a save is pending: a second instance quits before it has
+// loaded any settings.
+function flushSettings() {
+  if (!saveTimer) return;
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  try { fs.writeFileSync(settingsPath(), JSON.stringify(settings, null, 2)); } catch {}
 }
 function loadUsageCache() {
   try {
@@ -297,9 +303,13 @@ async function runPoll() {
   publishUsage();
 }
 
+function currentCodex() {
+  return lastPoll.codex || codexUsageFromSnapshot(lastLocal && lastLocal.codexSnap);
+}
+
 function publishUsage() {
   const { result, ag, serviceStatus } = lastPoll;
-  const codex = lastPoll.codex || codexUsageFromSnapshot(lastLocal && lastLocal.codexSnap);
+  const codex = currentCodex();
   maybeNotify(result.ok ? result.data : null, codex, ag);
   const payload = result.ok ? { ...result } : { ...result, stale: lastUsage };
   // Omit the local keys until a scan has finished so the renderer keeps its last data.
@@ -314,7 +324,7 @@ function publishUsage() {
   payload.plan = lastPoll.plan;
   if (usageHistory) payload.history = usageHistory.get();
   if (win && !win.isDestroyed()) win.webContents.send('usage', payload);
-  updateTrayTooltip(result.ok ? result.data : (lastUsage && lastUsage.data), codex, ag);
+  updateTrayTooltip();
 }
 
 // Manual refresh, shared by the header button and the tray item. The spinner
@@ -325,6 +335,7 @@ async function requestRefresh() {
     if (win && !win.isDestroyed()) win.webContents.send('refresh-state', { active });
   };
   notify(true);
+  antigravity.retryAgyToken();
   try {
     await yieldToEventLoop(); // flush the spinner IPC before the poll's first chunk of work
     await pollNow();
@@ -562,6 +573,8 @@ function createWindow() {
     saveSettings();
   });
 
+  win.on('session-end', flushSettings);
+
   win.webContents.on('did-finish-load', async () => {
     win.webContents.send('init', { collapsed: settings.collapsed });
     win.webContents.send('settings', publicSettings());
@@ -702,6 +715,7 @@ function publicSettings() {
 
 function pushSettings() {
   if (win && !win.isDestroyed()) win.webContents.send('settings', publicSettings());
+  updateTrayTooltip();
 }
 
 function setCollapsed(collapsed) {
@@ -735,6 +749,7 @@ function rebuildTrayMenu() {
         saveSettings();
         if (item.checked) applyAlwaysOnTop(win);
         else clearAlwaysOnTop(win);
+        pushSettings();
       },
     },
     {
@@ -755,6 +770,7 @@ function rebuildTrayMenu() {
       click: (item) => {
         settings.notify = item.checked;
         saveSettings();
+        pushSettings();
       },
     },
     {
@@ -848,10 +864,11 @@ function createTray() {
   }
 }
 
-function updateTrayTooltip(data, codex, ag) {
-  if (!tray) return;
-  const gauges = settings.showClaude ? extractGauges(data) : [];
-  if (settings.showCodex) gauges.push(...codexGauges(codex));
+function updateTrayTooltip() {
+  if (!tray || !lastPoll) return;
+  const { result, ag } = lastPoll;
+  const gauges = settings.showClaude ? extractGauges(result.ok ? result.data : (lastUsage && lastUsage.data)) : [];
+  if (settings.showCodex) gauges.push(...codexGauges(currentCodex()));
   if (settings.showAntigravity && ag) gauges.push(...antigravityGauges(ag));
   const visible = gauges.filter((g) => isGaugeVisible(g.key));
   if (!visible.length) { tray.setToolTip(APP_DISPLAY_NAME); return; }
@@ -945,9 +962,6 @@ function applyLoginItem() {
 }
 
 // ---------- IPC ----------
-ipcMain.on('resize', (_e, { width, height }) => {
-  applyWidgetBounds({ width: modeWidth(), height });
-});
 // Renderer may request height fitting only; width is owned by the main process.
 ipcMain.on('resize-height', (_e, { height }) => {
   applyWidgetBounds({ width: modeWidth(), height });
@@ -958,7 +972,6 @@ ipcMain.on('open-menu', () => {
   const menu = rebuildTrayMenu();
   if (menu) menu.popup({ window: win });
 });
-ipcMain.on('hide-window', () => win && win.hide());
 
 // In-app settings page writes back through here. Each key applies the same
 // side effects as its tray-menu counterpart, then re-syncs the renderer and
@@ -1043,6 +1056,8 @@ if (!gotLock) {
     startPolling();
     powerMonitor.on('resume', () => setTimeout(pollNow, 3000));
   });
+
+  app.on('before-quit', flushSettings);
 
   app.on('window-all-closed', (e) => {
     // stay in tray; quit only via menu

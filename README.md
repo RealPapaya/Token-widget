@@ -1,6 +1,6 @@
 # Claude Usage Widget
 
-Windows 桌面小工具，用來顯示 Claude Code / Codex 的用量狀態、倒數時間與簡易告警。
+Windows 桌面小工具，用來顯示 Claude Code / Codex / Antigravity 的用量狀態、倒數時間與簡易告警。
 
 [下載最新版 EXE](https://github.com/RealPapaya/Token-widget/releases/latest/download/usage%20widget.exe) | [查看所有 Releases](https://github.com/RealPapaya/Token-widget/releases) | [GitHub Actions 建置紀錄](https://github.com/RealPapaya/Token-widget/actions)
 
@@ -60,7 +60,7 @@ usage widget.exe
 - 依各型號 API 牌價逐次估算費用；沒有牌價的型號會註明未計入。
 - 支援系統 proxy、`HTTPS_PROXY`、`CLAUDE_CONFIG_DIR` 與 `CODEX_HOME`。
 - 登入憑證只讀不寫，只會送往各家官方 API。
-- 可設定顯示項目、寬度、透明度與輪詢間隔。
+- 可設定顯示項目、面板寬度、金額幣值與輪詢間隔。
 - Windows tray 常駐，適合放在桌面邊緣監看。
 
 ## 設定檔

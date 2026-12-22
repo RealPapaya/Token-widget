@@ -1,8 +1,7 @@
 'use strict';
-// 用量分布 and Token 組成 views. Claude rows come from the per-day buckets in
-// `claudeLocal.daily` (same calendar-day periods as 使用習慣); Codex rows come
-// from its session list. Loaded after habits.js, before renderer.js, and uses
-// renderer.js helpers/state at render time.
+// 用量分布 and Token 組成 views. All rows come from each brand's per-day
+// `daily` buckets (same calendar-day periods as 使用習慣). Loaded after
+// habits.js, before renderer.js, and uses renderer.js helpers/state at render time.
 
 const TOKEN_PARTS = {
   claude: [
@@ -85,18 +84,6 @@ function claudeDailyBars(daily) {
     cost: Object.values(day.sessionUsage || {})
       .reduce((sum, models) => sum + Object.values(models).reduce((s, split) => s + claudeSplitCost(split), 0), 0),
   }));
-}
-
-function codexDailyBars(sessions) {
-  const days = new Map();
-  for (const s of sessions) {
-    const key = localDateKey(new Date(sessionDateValue(s)));
-    const d = days.get(key) || { key, tokens: 0, cost: 0 };
-    d.tokens += Number(s.totalTokens) || 0;
-    d.cost += estimateSessionCost(s);
-    days.set(key, d);
-  }
-  return [...days.values()];
 }
 
 function localDateKey(d) {
@@ -194,23 +181,20 @@ function renderUsageBrand(box, brand, sessions, bars) {
   });
 }
 
+// [brand, per-day buckets, session list]; only called once a scan has finished.
+function localUsageByBrand() {
+  return [
+    ['claude', lastClaudeLocal.daily, lastClaudeLocal.sessions.sessions],
+    ['codex', lastCodexLocal.daily, lastCodexLocal.sessions],
+    ['antigravity', lastAntigravityLocal.daily, lastAntigravityLocal.sessions.sessions],
+  ];
+}
+
 function renderUsageDistribution(box) {
   appendSessionModeControls(box);
-  const claudeMeta = lastClaudeLocal && lastClaudeLocal.sessions && lastClaudeLocal.sessions.sessions;
-  const daily = lastClaudeLocal && lastClaudeLocal.daily;
-  if (daily) renderUsageBrand(box, 'claude', claudePeriodSessions(daily, claudeMeta), claudeDailyBars(daily));
-  else renderUsageBrand(box, 'claude', filterSessionsByPeriod(claudeMeta || []), []);
-  const codexAll = lastCodexLocal && Array.isArray(lastCodexLocal.sessions) ? lastCodexLocal.sessions : [];
-  const codexDaily = lastCodexLocal && lastCodexLocal.daily;
-  if (codexDaily) renderUsageBrand(box, 'codex', claudePeriodSessions(codexDaily, codexAll), claudeDailyBars(codexDaily));
-  else {
-    const codexSessions = filterSessionsByPeriod(codexAll).sort((a, b) => b.totalTokens - a.totalTokens);
-    renderUsageBrand(box, 'codex', codexSessions, codexDailyBars(codexSessions));
+  for (const [brand, daily, meta] of localUsageByBrand()) {
+    renderUsageBrand(box, brand, claudePeriodSessions(daily, meta), claudeDailyBars(daily));
   }
-  const agMeta = lastAntigravityLocal && lastAntigravityLocal.sessions && lastAntigravityLocal.sessions.sessions;
-  const agDaily = lastAntigravityLocal && lastAntigravityLocal.daily;
-  if (agDaily) renderUsageBrand(box, 'antigravity', claudePeriodSessions(agDaily, agMeta), claudeDailyBars(agDaily));
-  else renderUsageBrand(box, 'antigravity', filterSessionsByPeriod(agMeta || []), []);
 }
 
 // Token / cost split by category. Codex reports cached ⊂ input and
@@ -231,7 +215,7 @@ function tokenParts(sessions, brand) {
       models[m] = (models[m] || 0) + cRead + cWrite + cIn + cOut;
     }
   }
-  return { tokens, cost, models, reasoning: sessionTotal(sessions, 'reasoningOutputTokens') };
+  return { tokens, cost, models, reasoning: sessions.reduce((sum, s) => sum + s.reasoningOutputTokens, 0) };
 }
 
 function appendTokenComposition(box, brand, sessions) {
@@ -294,13 +278,7 @@ function appendTokenComposition(box, brand, sessions) {
 }
 
 function renderTokenCompositionView(box) {
-  const claudeMeta = lastClaudeLocal && lastClaudeLocal.sessions && lastClaudeLocal.sessions.sessions;
-  const daily = lastClaudeLocal && lastClaudeLocal.daily;
-  appendTokenComposition(box, 'claude', daily ? claudePeriodSessions(daily, claudeMeta) : filterSessionsByPeriod(claudeMeta || []));
-  const codexAll = lastCodexLocal && Array.isArray(lastCodexLocal.sessions) ? lastCodexLocal.sessions : [];
-  const codexDaily = lastCodexLocal && lastCodexLocal.daily;
-  appendTokenComposition(box, 'codex', codexDaily ? claudePeriodSessions(codexDaily, codexAll) : filterSessionsByPeriod(codexAll));
-  const agMeta = lastAntigravityLocal && lastAntigravityLocal.sessions && lastAntigravityLocal.sessions.sessions;
-  const agDaily = lastAntigravityLocal && lastAntigravityLocal.daily;
-  appendTokenComposition(box, 'antigravity', agDaily ? claudePeriodSessions(agDaily, agMeta) : filterSessionsByPeriod(agMeta || []));
+  for (const [brand, daily, meta] of localUsageByBrand()) {
+    appendTokenComposition(box, brand, claudePeriodSessions(daily, meta));
+  }
 }

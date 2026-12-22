@@ -28,6 +28,7 @@ function formatModelName(id) {
 
 const HABIT_TOOL_NAMES = {
   Bash: '執行指令',
+  bash: '執行指令',
   PowerShell: '執行指令',
   run_command: '執行指令',
   shell_command: '執行指令',
@@ -36,14 +37,17 @@ const HABIT_TOOL_NAMES = {
   Read: '讀取檔案',
   view_file: '讀取檔案',
   view_image: '讀取檔案',
+  read_file: '讀取檔案',
   Edit: '修改檔案',
   MultiEdit: '修改檔案',
   replace_file_content: '修改檔案',
   multi_replace_file_content: '修改檔案',
   apply_patch: '修改檔案',
+  edit_file: '修改檔案',
   NotebookEdit: '修改檔案',
   Write: '建立檔案',
   write_to_file: '建立檔案',
+  write_file: '建立檔案',
   Grep: '搜尋內容',
   grep_search: '搜尋內容',
   Glob: '尋找與瀏覽',
@@ -67,10 +71,17 @@ const HABIT_TOOL_NAMES = {
   Monitor: '背景與排程',
   wait: '背景與排程',
   schedule: '背景與排程',
+  ScheduleWakeup: '背景與排程',
+  CronCreate: '背景與排程',
+  CronList: '背景與排程',
+  CronDelete: '背景與排程',
   TodoWrite: '計畫與待辦',
   update_plan: '計畫與待辦',
   get_goal: '計畫與待辦',
   update_goal: '計畫與待辦',
+  update_steps: '計畫與待辦',
+  TaskCreate: '計畫與待辦',
+  TaskUpdate: '計畫與待辦',
   WebSearch: '網路與網頁',
   search_web: '網路與網頁',
   WebFetch: '網路與網頁',
@@ -80,12 +91,14 @@ const HABIT_TOOL_NAMES = {
   ask_question: '詢問使用者',
   request_user_input: '詢問使用者',
   Skill: '技能呼叫',
+  generate_image: '產生圖片',
   list_mcp_resources: 'MCP 資源',
   list_mcp_resource_templates: 'MCP 資源',
 };
 const HABIT_CONTEXT_BUCKETS = ['< 50K', '50–100K', '100–200K', '200–400K', '≥ 400K'];
 
 function habitToolLabel(name) {
+  if (name.startsWith('mcp_chrome_devtools_')) return 'MCP · chrome devtools';
   const mcp = /^mcp__(.+?)__/.exec(name);
   if (mcp) return `MCP · ${mcp[1].replace(/^claude_ai_/, '').replace(/[-_]/g, ' ')}`;
   return HABIT_TOOL_NAMES[name] || name;
