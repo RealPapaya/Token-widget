@@ -13,7 +13,7 @@ Everything below is project-specific and adds to those rules.
 ## Project Specifics
 - What this project is: Windows Electron desktop widget showing Claude Code, Codex, and API usage limits with countdown/status UI.
 - Build: `npm run dist:win`
-- Test: `node --check main.js; node --check preload.js; node --check renderer/renderer.js`
+- Test: `npm test; node --check main.js; node --check preload.js; node --check renderer/renderer.js`
 - Run locally: `npm start`
 - Module convention: new renderer behavior belongs in `renderer/`; shared process files (`main.js`, `preload.js`, `renderer/renderer.js`, `renderer/style.css`) receive only focused integration changes.
 - Do NOT touch without asking: release/signing automation, user credential/cache files under home directories, and global harness files outside this repo.

@@ -6,12 +6,16 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const zlib = require('zlib');
 const { fileURLToPath } = require('url');
 const { decodeProto } = require('./antigravity');
+const { CLAUDE_HOME, CODEX_HOME } = require('./provider-paths');
+const { turnCost } = require('./pricing');
 
-const CLAUDE_PROJECTS_DIR = path.join(os.homedir(), '.claude', 'projects');
-const CLAUDE_STATS_PATH = path.join(os.homedir(), '.claude', 'stats-cache.json');
-const CODEX_SESSIONS_DIR = path.join(os.homedir(), '.codex', 'sessions');
+const CLAUDE_TRANSCRIPT_DIRS = ['projects', 'transcripts'].map((d) => path.join(CLAUDE_HOME, d));
+const CLAUDE_STATS_PATH = path.join(CLAUDE_HOME, 'stats-cache.json');
+const CODEX_SESSIONS_DIR = path.join(CODEX_HOME, 'sessions');
+const CODEX_ROLLOUT_DIRS = [CODEX_SESSIONS_DIR, path.join(CODEX_HOME, 'archived_sessions')];
 const AG_ROOTS = [
   { dir: path.join(os.homedir(), '.gemini', 'antigravity-cli'), pb: 'jetbox_summaries_proto.pb' },
   { dir: path.join(os.homedir(), '.gemini', 'antigravity'), pb: 'agyhub_summaries_proto.pb' },
@@ -104,6 +108,15 @@ function extractCodexPrompt(raw) {
   return compactTaskText(slashCommandText(text), 140);
 }
 
+// Forked sessions copy earlier events into a new rollout with new timestamps
+// but the same turn id and counters.
+function codexEventId(turn, total, last) {
+  const counts = (u) => (u
+    ? [u.input_tokens, u.cached_input_tokens, u.output_tokens, u.reasoning_output_tokens, u.total_tokens].join(',')
+    : '');
+  return `${turn}|${counts(total)}|${counts(last)}`;
+}
+
 function parseCodexRollout(file) {
   const text = fs.readFileSync(file, 'utf8');
   let rawId = path.basename(file).replace(/^rollout-/, '').replace(/\.jsonl$/, '');
@@ -121,7 +134,8 @@ function parseCodexRollout(file) {
   const work = [];
   const pendingTools = [];
   let prevTotal = 0, prevInput = 0, prevCached = 0, prevOutput = 0, prevReasoning = 0;
-  let lastContext = 0, stepSeq = 0;
+  let lastContext = 0;
+  let turnId = null;
   let turnStartMs = null, turnEndMs = null, turnEndTs = null;
   const flushWork = () => {
     if (turnStartMs != null && turnEndMs != null && turnEndMs > turnStartMs && turnEndTs) {
@@ -169,6 +183,7 @@ function parseCodexRollout(file) {
     }
     if (obj.type === 'turn_context') {
       if (payload.model) model = payload.model;
+      turnId = payload.turn_id || null;
       if (!cwd && payload.cwd) cwd = payload.cwd;
       continue;
     }
@@ -250,18 +265,18 @@ function parseCodexRollout(file) {
       lastContext = last && num(last.input_tokens) > 0 ? num(last.input_tokens) : rawInput;
       if (totalTokens <= 0 && !pendingTools.length) continue;
       turns.push({
-        id: `${rawId}:${++stepSeq}`,
+        id: codexEventId(turnId || ts, tot, last),
         ts,
         model,
         sidechain: isSubagent,
-        usage: { inputTokens, cachedInputTokens, cacheCreationInputTokens: 0, outputTokens, reasoningOutputTokens, totalTokens },
+        usage: { inputTokens, cachedInputTokens, cacheCreationInputTokens: 0, outputTokens, reasoningOutputTokens, totalTokens, promptTokens: lastContext },
         tools: pendingTools.splice(0),
       });
     }
   }
   if (pendingTools.length) {
     turns.push({
-      id: `${rawId}:${++stepSeq}`,
+      id: `${path.basename(file)}:tools`,
       ts: updatedAt || startedAt,
       model,
       sidechain: isSubagent,
@@ -277,7 +292,7 @@ const codexRolloutCache = new Map();
 
 function readCodexTranscripts() {
   const files = [];
-  collectRolloutFiles(CODEX_SESSIONS_DIR, files);
+  for (const dir of CODEX_ROLLOUT_DIRS) collectRolloutFiles(dir, files);
   const seen = new Set();
   const rawList = [];
   for (const f of files) {
@@ -294,6 +309,7 @@ function readCodexTranscripts() {
   for (const p of codexRolloutCache.keys()) {
     if (!seen.has(p)) codexRolloutCache.delete(p);
   }
+  keepFirstOwner(rawList);
   const parentMap = new Map();
   for (const t of rawList) {
     if (t.parentId) parentMap.set(t.rawId, t.parentId);
@@ -353,10 +369,11 @@ function claudeMessageUsage(message) {
   const inputTokens = num(u.input_tokens);
   const cachedInputTokens = num(u.cache_read_input_tokens);
   const cacheCreationInputTokens = num(u.cache_creation_input_tokens);
+  const cacheCreation1hTokens = num(u.cache_creation && u.cache_creation.ephemeral_1h_input_tokens);
   const outputTokens = num(u.output_tokens);
   const totalTokens = inputTokens + cachedInputTokens + cacheCreationInputTokens + outputTokens;
   if (totalTokens <= 0) return null;
-  return { inputTokens, cachedInputTokens, cacheCreationInputTokens, outputTokens, totalTokens };
+  return { inputTokens, cachedInputTokens, cacheCreationInputTokens, cacheCreation1hTokens, outputTokens, totalTokens };
 }
 
 // A prompt the user actually typed: not tool results, injected meta/system
@@ -476,7 +493,7 @@ const claudeTranscriptCache = new Map();
 
 function readClaudeTranscripts() {
   const files = [];
-  collectClaudeTranscriptFiles(CLAUDE_PROJECTS_DIR, files);
+  for (const dir of CLAUDE_TRANSCRIPT_DIRS) collectClaudeTranscriptFiles(dir, files);
   const seen = new Set();
   const parsed = [];
   for (const f of files) {
@@ -493,21 +510,25 @@ function readClaudeTranscripts() {
   for (const p of claudeTranscriptCache.keys()) {
     if (!seen.has(p)) claudeTranscriptCache.delete(p);
   }
-  // Resumed/forked sessions copy earlier history into a new file; the file
-  // that started first owns each message.id so those turns are counted once.
-  // (Start time, not mtime: appending to the original later must not move
-  // ownership to the fork.)
+  return keepFirstOwner(parsed);
+}
+
+// Resumed/forked sessions copy earlier history into a new file; the file
+// that started first owns each turn id so those turns are counted once.
+// (Start time, not mtime: appending to the original later must not move
+// ownership to the fork.)
+function keepFirstOwner(transcripts) {
   const startOf = (t) => Date.parse(t.startedAt) || t.mtime;
-  parsed.sort((a, b) => startOf(a) - startOf(b));
+  transcripts.sort((a, b) => startOf(a) - startOf(b));
   const owned = new Set();
-  for (const t of parsed) {
+  for (const t of transcripts) {
     t.turns = t.turns.filter((turn) => {
       if (owned.has(turn.id)) return false;
       owned.add(turn.id);
       return true;
     });
   }
-  return parsed;
+  return transcripts;
 }
 
 function emptyClaudeUsage() {
@@ -518,21 +539,25 @@ function emptyClaudeUsage() {
     outputTokens: 0,
     reasoningOutputTokens: 0,
     totalTokens: 0,
+    cost: [0, 0, 0, 0],
+    unpricedTokens: 0,
   };
 }
 
-function addClaudeUsage(target, u) {
+function addClaudeUsage(target, u, cost) {
   target.inputTokens += u.inputTokens;
   target.cachedInputTokens += u.cachedInputTokens;
   target.cacheCreationInputTokens += u.cacheCreationInputTokens;
   target.outputTokens += u.outputTokens;
   target.reasoningOutputTokens += u.reasoningOutputTokens || 0;
   target.totalTokens += u.totalTokens;
+  if (cost) cost.forEach((v, i) => { target.cost[i] += v; });
+  else target.unpricedTokens += u.totalTokens;
 }
 
 // One row per sessionId: subagent transcripts (…/subagents/*.jsonl carry the
 // parent's sessionId) fold into their parent session.
-function claudeSessionBreakdown(transcripts, limit = CLAUDE_SESSION_BREAKDOWN_LIMIT) {
+function claudeSessionBreakdown(transcripts, brand, limit = CLAUDE_SESSION_BREAKDOWN_LIMIT) {
   const groups = new Map();
   for (const t of transcripts) {
     let g = groups.get(t.id);
@@ -545,10 +570,11 @@ function claudeSessionBreakdown(transcripts, limit = CLAUDE_SESSION_BREAKDOWN_LI
     for (const turn of t.turns) {
       if (turn.usage.totalTokens <= 0) continue;
       g.assistantTurns += 1;
-      addClaudeUsage(g.usage, turn.usage);
       const m = turn.model || t.model || 'unknown';
+      const cost = turnCost(brand, m, turn.usage);
+      addClaudeUsage(g.usage, turn.usage, cost);
       if (!g.modelUsage[m]) g.modelUsage[m] = emptyClaudeUsage();
-      addClaudeUsage(g.modelUsage[m], turn.usage);
+      addClaudeUsage(g.modelUsage[m], turn.usage, cost);
     }
   }
   const sessions = [...groups.values()]
@@ -601,7 +627,7 @@ function localDayKey(ts) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-function claudeDailyHabits(transcripts) {
+function claudeDailyHabits(transcripts, brand) {
   const days = {};
   const sessionSets = new Map();
   const dayOf = (ts) => {
@@ -624,8 +650,10 @@ function claudeDailyHabits(transcripts) {
         compactPreTokens: 0,
         tools: {},
         sessions: [],
-        // [input, cacheRead, cacheWrite, output] — the day total, and per
-        // session per model so the renderer can price and rank by day.
+        // usage: the day's [input, cacheRead, cacheWrite, output].
+        // sessionUsage: per session per model, [input, cacheRead, cacheWrite,
+        // output, reasoning, then the USD cost of the first four, and the
+        // tokens that have no known price].
         usage: [0, 0, 0, 0],
         sessionUsage: {},
       };
@@ -646,8 +674,11 @@ function claudeDailyHabits(transcripts) {
       day.models[m] = (day.models[m] || 0) + u.totalTokens;
       const split = [u.inputTokens, u.cachedInputTokens, u.cacheCreationInputTokens, u.outputTokens, u.reasoningOutputTokens || 0];
       const perSession = day.sessionUsage[t.id] || (day.sessionUsage[t.id] = {});
-      const perModel = perSession[m] || (perSession[m] = [0, 0, 0, 0, 0]);
+      const perModel = perSession[m] || (perSession[m] = new Array(10).fill(0));
       split.forEach((v, i) => { if (i < 4) day.usage[i] += v; perModel[i] += v; });
+      const cost = turnCost(brand, m, u);
+      if (cost) cost.forEach((v, i) => { perModel[5 + i] += v; });
+      else perModel[9] += u.totalTokens;
       if (t.isSubagent || turn.sidechain) {
         day.subagentTokens += u.totalTokens;
         continue;
@@ -753,9 +784,11 @@ function fmtCompactTokens(n) {
 
 // ---------- Antigravity (Google) transcripts ----------
 function normalizeAntigravityModel(raw) {
-  const s = String(raw || '').trim().replace(/\s*\([^)]*\)\s*$/, '').toLowerCase();
+  const trimmed = String(raw || '').trim();
+  if (trimmed.toLowerCase().includes('argon')) return 'gemini-4-argon';
+  const s = trimmed.replace(/\s*\([^)]*\)\s*$/, '').toLowerCase();
   if (!s || s === 'inherit' || s === 'none') return null;
-  if (s.includes('argon') || (s.includes('gemini') && s.includes('pro')) || s === 'pro') return 'gemini-3.1-pro';
+  if ((s.includes('gemini') && s.includes('pro')) || s === 'pro') return 'gemini-3.1-pro';
   if (s.includes('flash_lite') || s.includes('flash-lite')) return 'gemini-3.1-flash-lite';
   if (s.includes('flash')) return 'gemini-3-flash';
   if (s.includes('opus')) return s.includes('5.5') || s.includes('5-5') ? 'claude-opus-5-5' : 'claude-opus-4-6';
@@ -1064,6 +1097,36 @@ function latestCodexRateLimits() {
   return best;
 }
 
+// ---------- parsed-transcript cache on disk ----------
+// Parsing a multi-GB history takes close to a minute, so the parsed form is
+// kept between launches. Entries are checked by mtime + size like the in-memory
+// caches; bump PARSER_VERSION whenever a parser's output changes.
+const PARSER_VERSION = 1;
+const CACHE_SAVE_INTERVAL_MS = 30 * 60 * 1000;
+const parsedCaches = { claude: claudeTranscriptCache, codex: codexRolloutCache, antigravity: antigravityTranscriptCache };
+let cacheSavedAt = 0;
+
+function loadParsedCache(file) {
+  try {
+    const saved = JSON.parse(zlib.gunzipSync(fs.readFileSync(file)).toString('utf8'));
+    if (saved.version !== PARSER_VERSION) return;
+    for (const [name, cache] of Object.entries(parsedCaches)) {
+      for (const [p, entry] of saved[name]) cache.set(p, entry);
+    }
+  } catch {}
+}
+
+function saveParsedCache(file, now = Date.now()) {
+  if (now - cacheSavedAt < CACHE_SAVE_INTERVAL_MS) return;
+  cacheSavedAt = now;
+  const out = { version: PARSER_VERSION };
+  for (const [name, cache] of Object.entries(parsedCaches)) out[name] = [...cache];
+  try {
+    fs.writeFileSync(`${file}.tmp`, zlib.gzipSync(JSON.stringify(out), { level: 1 }));
+    fs.renameSync(`${file}.tmp`, file);
+  } catch {}
+}
+
 // One full scan of all local usage sources. Called from the worker entry
 // below; everything returned must be structured-cloneable.
 function scanAll() {
@@ -1072,33 +1135,36 @@ function scanAll() {
   const agTranscripts = readAntigravityTranscripts();
   return {
     claudeLocal: {
-      sessions: claudeSessionBreakdown(transcripts),
-      daily: claudeDailyHabits(transcripts),
+      sessions: claudeSessionBreakdown(transcripts, 'claude'),
+      daily: claudeDailyHabits(transcripts, 'claude'),
       habits: readClaudeStatsHabits(),
     },
     codexSessions: {
-      ...claudeSessionBreakdown(codexTranscripts, CODEX_SESSION_BREAKDOWN_LIMIT),
-      daily: claudeDailyHabits(codexTranscripts),
+      ...claudeSessionBreakdown(codexTranscripts, 'codex', CODEX_SESSION_BREAKDOWN_LIMIT),
+      daily: claudeDailyHabits(codexTranscripts, 'codex'),
     },
     codexSnap: latestCodexRateLimits(), // { rl, ts } | null
     antigravityLocal: {
-      sessions: claudeSessionBreakdown(agTranscripts),
-      daily: claudeDailyHabits(agTranscripts),
+      sessions: claudeSessionBreakdown(agTranscripts, 'antigravity'),
+      daily: claudeDailyHabits(agTranscripts, 'antigravity'),
     },
   };
 }
 
-module.exports = { scanAll };
+module.exports = { scanAll, loadParsedCache, saveParsedCache };
 
 // ---------- worker entry ----------
 // When loaded via `new Worker(...)`, respond to scan requests from main.js.
 try {
-  const { parentPort } = require('worker_threads');
+  const { parentPort, workerData } = require('worker_threads');
   if (parentPort) {
+    const cacheFile = workerData && workerData.cacheFile;
+    if (cacheFile) loadParsedCache(cacheFile);
     parentPort.on('message', (msg) => {
       let result = null;
       try { result = scanAll(); } catch {}
       parentPort.postMessage({ id: msg && msg.id, result });
+      if (cacheFile && result) saveParsedCache(cacheFile);
     });
   }
 } catch {}

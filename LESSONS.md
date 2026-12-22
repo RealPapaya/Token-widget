@@ -15,6 +15,31 @@ Machine-global lessons go to `C:\Users\morris_hsueh\.agents\institution\lessons.
 
 ---
 
+## a-403-is-not-always-a-dead-login (2026-12-22)
+- Trap: Every 401/403 held the token until it changed, so a company proxy block page or a region block counted as an expired login.
+- Cost: Caught in review; on such a machine the gauges would have stayed on "登入已過期" long after the network was fixed.
+- Rule: Hold a token only on an API error about the login itself, and let every hold expire (usage-gate.js, 1 hour).
+
+## never-await-the-transcript-scan-before-sending-gauges (2026-12-22)
+- Trap: `runPoll()` awaited the transcript scan before sending network gauges, and dropped scans over 30 s. A 2.7 GB history needs about 50 s cold.
+- Cost: After every launch the gauges came late and 用量分析 stayed empty until the next poll.
+- Rule: Run the scan beside the network requests, re-publish when it finishes, and keep the parsed form on disk (`transcript-cache.json.gz`, 1.3 s warm). Bump `PARSER_VERSION` in local-usage.js when a parser's output changes.
+
+## claude-model-weekly-limits-live-in-limits-array (2026-12-22)
+- Trap: The Claude usage API reports per-model weekly limits (Fable) only as `limits[]` entries with `kind: "weekly_scoped"`; the top-level `seven_day_*` keys stay null.
+- Cost: A Fable limit at 90% was invisible in the widget, the tray and the notifications.
+- Rule: Normalize payloads in `normalizeClaudeUsage()` (claude-usage.js). When a gauge is missing, look at the raw `usage-cache.json` before assuming the API lacks it.
+
+## price-per-request-with-exact-model-rates (2026-12-22)
+- Trap: Family-level rates priced Fable 5.2 as Sonnet and Opus 5.5 as Opus 4.8, and ignored 1-hour cache writes and long-context tiers.
+- Cost: Every cost figure was wrong.
+- Rule: Price each turn in the scanner through `pricing.js`; unknown models stay unpriced and the UI says so.
+
+## agy-argon-split-pool-requires-cli-usage (2026-11-16)
+- Trap: Direct calls to `v1internal:retrieveUserQuotaSummary` only return `gemini-5h`, `gemini-weekly`, `3p-5h`, and `3p-weekly`, omitting Pro-plan split pools such as `Gemini 4 Argon` (`gemini-argon-wtu-weekly`). Separately, stripping trailing `(...)` in `normalizeAntigravityModel()` before checking `argon` dropped `(Argon)` from `"Orchestrator (Argon)"`, and mapping `argon` to `gemini-3.1-pro` merged Argon token analytics under `Gemini 3.1 Pro`.
+- Cost: Argon weekly quota was invisible in the Antigravity section, and 162M Argon transcript tokens showed up as Gemini 3.1 Pro (or `orchestrator`).
+- Rule: Query `agy usage --output-format json` first (`-p /usage` only for agy 1.1.11-1.5.21; older builds bill it as a prompt) (preserving the prior snapshot on transient CLI failures and falling back to `retrieveUserQuotaSummary` only on `ENOENT`), check `argon` in `normalizeAntigravityModel()` before stripping parentheticals, and map `argon` to `gemini-4-argon` / `'Gemini 4 Argon'`.
+
 ## brand-themed-model-and-context-palettes (2026-10-19)
 - Win: Scoping `--model-0` to the brand's primary color (`--codex` blue / `--antigravity` purple) and adjusting one non-clashing secondary slot on `.brand-codex` / `.brand-antigravity` themes both `模型分布` (`.habit-stack` / `.habit-legend`) and `模型成本` (`.insight-row`) without duplicate code. Passing `brand` to `appendHabitContext` with a 5-step monotonic monochrome gradient (`.c0`–`.c4`, 14-17% lightness jump per step) gives each brand its own identity while keeping segments crisp.
 - Benefit: Codex and Antigravity rank-1 models and context bars no longer render in Claude orange, while models remain distinct across all three brands.
@@ -26,7 +51,7 @@ Machine-global lessons go to `C:\Users\morris_hsueh\.agents\institution\lessons.
 - Rule: For Codex rollouts, extract prompts from `event_msg` (`user_message` + `item_completed:UserMessage`), pre-filter out `function_call_output` / `custom_tool_call_output` before `JSON.parse`, skip `token_count` when `total_tokens === prevTotal` and fall back to `last_token_usage` when `total_tokens < prevTotal`, and route all three brands through the same disjoint `[freshInput, cachedRead, cacheWrite, output, reasoning]` `modelUsage` pipeline.
 
 ## agy-transcript-summaries-and-turn-work-time (2026-10-19)
-- Trap: Antigravity (`~/.gemini/antigravity-cli` and `~/.gemini/antigravity`) stores `cwd`, `parentId` (`2.17.5`), and `rootId` (`2.17.6`) in `jetbox_summaries_proto.pb` / `agyhub_summaries_proto.pb`, logs `Model Selection` changes inside `USER_INPUT` text (`Gemini 4 Argon` = `Gemini 3.1 Pro`, `Gemini 3.8 Flash` = `Gemini 3 Flash`), omits `input_tokens` on pre-2026-10-15 turns, and does not write `turn_duration` events. Updating `turnEndMs` before flushing on the next `USER_EXPLICIT` prompt counts multi-day idle gaps between prompts as active execution time.
+- Trap: Antigravity (`~/.gemini/antigravity-cli` and `~/.gemini/antigravity`) stores `cwd`, `parentId` (`2.17.5`), and `rootId` (`2.17.6`) in `jetbox_summaries_proto.pb` / `agyhub_summaries_proto.pb`, logs `Model Selection` changes inside `USER_INPUT` text (now splits `Gemini 4 Argon` to `gemini-4-argon`; `Gemini 3.8 Flash` = `Gemini 3 Flash`), omits `input_tokens` on pre-2026-10-15 turns, and does not write `turn_duration` events. Updating `turnEndMs` before flushing on the next `USER_EXPLICIT` prompt counts multi-day idle gaps between prompts as active execution time.
 - Cost: Subagents would appear as separate sessions without `.pb` parent folding, pre-2026-10-15 tool calls were skipped by the `totalTokens <= 0` guard, and `執行時間` showed 74 hours instead of 4.0 hours.
 - Rule: Fold subagent transcripts via `.pb` (`2.17.6` / `2.17.5`) + `invoke_subagent` output, record `day.tools` before the `u.totalTokens <= 0` guard in `claudeDailyHabits`, and flush turn work duration before updating `turnStartMs`/`turnEndMs` on `USER_EXPLICIT` prompts while capping intra-turn step gaps at 15 minutes.
 

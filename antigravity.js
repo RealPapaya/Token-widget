@@ -349,7 +349,7 @@ function modelsFromAuthorized(auth) {
 }
 
 const AG_MODEL_ORDER = [
-  'claude-5h', 'claude-weekly', 'gemini-5h', 'gemini-weekly',
+  'claude-5h', 'claude-weekly', 'gemini-5h', 'gemini-weekly', 'argon-5h', 'argon-weekly',
   'claude', 'gemini-pro', 'gemini-flash', 'gemini-image',
   'claude-4-5', 'g3-pro', 'g3-flash', 'g3-image',
 ];
@@ -358,13 +358,10 @@ const AG_MODEL_ORDER = [
 // The cockpit cache above is written by the IDE's Cockpit extension, not by
 // the agy CLI, so it goes stale for CLI-only users. agy keeps quota in
 // memory and its local server needs a CSRF token only its own children get
-// (hooks don't), so the widget asks Google directly with agy's OAuth token:
-//   Windows Credential Manager `gemini:antigravity` -> { token: { access_token, expiry } }
-//   POST daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary
-// Returns the two shared model groups (Gemini Models, Claude & GPT models),
-// each with a 5-hour and a weekly bucket. The token is read-only here and
-// never refreshed: agy refreshes it hourly while it runs. When it has
-// expired the last good snapshot is shown and flagged stale after a day.
+// (hooks don't), so refresh first via `agy usage --output-format json`
+// (which also includes plan-split groups such as Gemini 4 Argon and refreshes
+// expired OAuth tokens), falling back to Google's quota endpoint directly with
+// agy's read-only keyring token when the CLI binary is unavailable.
 const AG_AGY_SNAPSHOT = path.join(os.homedir(), '.usage-widget', 'agy-quota.json');
 const AGY_KEYRING_TARGET = 'gemini:antigravity';
 const AGY_QUOTA_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary';
@@ -372,18 +369,29 @@ const AGY_QUOTA_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal:retr
 const AGY_USER_AGENT = 'antigravity/99.0.0 windows/amd64';
 
 const AGY_BUCKET_LABELS = {
-  '3p-5h':         { id: 'claude-5h',     label: 'Claude 5 小時' },
-  '3p-weekly':     { id: 'claude-weekly', label: 'Claude 7 天' },
-  'gemini-5h':     { id: 'gemini-5h',     label: 'Gemini 5 小時' },
-  'gemini-weekly': { id: 'gemini-weekly', label: 'Gemini 7 天' },
+  '3p-5h':                   { id: 'claude-5h',     label: 'Claude 5 小時' },
+  '3p-weekly':               { id: 'claude-weekly', label: 'Claude 7 天' },
+  'gemini-5h':               { id: 'gemini-5h',     label: 'Gemini 5 小時' },
+  'gemini-weekly':           { id: 'gemini-weekly', label: 'Gemini 7 天' },
+  'gemini-argon-wtu-5h':     { id: 'argon-5h',      label: 'Argon 5 小時' },
+  'gemini-argon-wtu-weekly': { id: 'argon-weekly',  label: 'Argon 7 天' },
 };
+
+function mapAgyBucket(m) {
+  if (Object.hasOwn(AGY_BUCKET_LABELS, m.modelId)) return AGY_BUCKET_LABELS[m.modelId];
+  if (/argon/i.test(m.modelId)) {
+    if (/5h/i.test(m.modelId)) return { id: 'argon-5h', label: 'Argon 5 小時' };
+    if (/weekly/i.test(m.modelId)) return { id: 'argon-weekly', label: 'Argon 7 天' };
+  }
+  return { id: m.modelId, label: m.label || m.modelId };
+}
 
 function modelsFromAgySnapshot(snap) {
   if (!snap || !Array.isArray(snap.models)) return [];
   const out = [];
   for (const m of snap.models) {
     if (!m || typeof m.remainingFraction !== 'number') continue;
-    const mapped = AGY_BUCKET_LABELS[m.modelId] || { id: m.modelId, label: m.label || m.modelId };
+    const mapped = mapAgyBucket(m);
     const resetMs = m.resetTime ? Date.parse(m.resetTime) : null;
     out.push({
       id: mapped.id,
@@ -479,27 +487,131 @@ function postJson(url, token, body) {
 let agyToken = null;
 const TOKEN_SKEW_MS = 60 * 1000;
 
+function resolveAgyBinary() {
+  if (process.platform === 'win32') {
+    const local = path.join(
+      process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
+      'agy', 'bin', 'agy.exe'
+    );
+    try { if (fs.statSync(local).isFile()) return local; } catch {}
+  } else {
+    // Apps started from the Finder do not get the shell's PATH.
+    const dirs = [path.join(os.homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin'];
+    const found = dirs.map((d) => path.join(d, 'agy')).find((p) => fs.existsSync(p));
+    if (found) return found;
+  }
+  return 'agy';
+}
+
+function normalizeQuotaGroups(groups) {
+  if (!Array.isArray(groups)) return [];
+  const out = [];
+  for (const g of groups) {
+    for (const b of (g && Array.isArray(g.buckets) ? g.buckets : [])) {
+      const id = b && (b.bucketId || b.id);
+      if (!id || b.disabled === true) continue;
+      const resetRaw = b.resetTime || b.reset_time;
+      const resetTime = Date.parse(resetRaw) > 0 ? resetRaw : null;
+      // Protobuf JSON omits remainingFraction / remaining_fraction when it equals 0 (100% used).
+      const remRaw = typeof b.remainingFraction === 'number'
+        ? b.remainingFraction
+        : b.remaining_fraction;
+      // An untouched pool has no reset time yet; without a number either, nothing is known.
+      if (typeof remRaw !== 'number' && !resetTime) continue;
+      const rem = typeof remRaw === 'number' ? remRaw : 0;
+      out.push({
+        modelId: id,
+        label: b.displayName || b.name || id,
+        remainingFraction: rem,
+        resetTime,
+      });
+    }
+  }
+  return out;
+}
+
+// `agy usage` never signs in interactively. Before it existed, `-p /usage` was
+// the free equivalent, and before 1.1.11 that text was sent to a model as a
+// billed prompt, so older builds are not asked at all.
+function agyUsageArgs(version) {
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(version || '');
+  if (!m) return null;
+  const v = (Number(m[1]) * 1e6) + (Number(m[2]) * 1e3) + Number(m[3]);
+  if (v >= 1005022) return ['usage', '--output-format', 'json'];
+  if (v >= 1001011) return ['-p', '/usage', '--output-format', 'json', '--log-file', os.devNull];
+  return null;
+}
+
+// Quota groups from agy's stdout, which may carry log lines around the JSON.
+function parseAgyUsage(stdout) {
+  for (const line of String(stdout || '').split('\n')) {
+    if (!line.trim().startsWith('{')) continue;
+    let out;
+    try { out = JSON.parse(line); } catch { continue; }
+    if (out.num_turns > 0 || out.conversation_id) return { billed: true, groups: null };
+    const command = out.command;
+    if (out.status !== 'SUCCESS' || !command || command.name !== 'usage') continue;
+    const groups = normalizeQuotaGroups(command.data && command.data.groups);
+    return { billed: false, groups: groups.length ? groups : null };
+  }
+  return { billed: false, groups: null };
+}
+
+function runAgy(bin, args, timeout) {
+  const { execFile } = require('child_process');
+  return new Promise((resolve) => {
+    execFile(
+      bin,
+      args,
+      {
+        windowsHide: true,
+        timeout,
+        maxBuffer: 1024 * 1024,
+        env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+      },
+      (err, stdout) => resolve({ err, stdout: String(stdout || '') })
+    );
+  });
+}
+
+const AGY_VERSION_TTL_MS = 60 * 60 * 1000;
+let agyVersion = null; // { args, checkedAt }
+let agyRanModelTurn = false;
+
+async function fetchQuotaViaAgyCli() {
+  if (agyRanModelTurn) return { unavailable: true, groups: null };
+  const bin = resolveAgyBinary();
+  if (!agyVersion || Date.now() - agyVersion.checkedAt > AGY_VERSION_TTL_MS) {
+    const { err, stdout } = await runAgy(bin, ['--version'], 10000);
+    if (err) return { unavailable: err.code === 'ENOENT', groups: null };
+    agyVersion = { args: agyUsageArgs(stdout), checkedAt: Date.now() };
+  }
+  if (!agyVersion.args) return { unavailable: true, groups: null };
+  const { stdout } = await runAgy(bin, agyVersion.args, 30000);
+  const { billed, groups } = parseAgyUsage(stdout);
+  agyRanModelTurn = billed;
+  return { unavailable: billed, groups };
+}
+
 // Fetch live agy quota and rewrite the snapshot. Resolves true when a fresh
 // snapshot was written; every failure leaves the previous snapshot in place.
 async function refreshAgyQuota(snapshotFile = AG_AGY_SNAPSHOT) {
-  if (!agyToken || agyToken.expiresAt - TOKEN_SKEW_MS < Date.now()) {
-    agyToken = await readAgyToken();
-  }
-  if (!agyToken || agyToken.expiresAt - TOKEN_SKEW_MS < Date.now()) return false;   // agy not refreshing it
+  const cli = await fetchQuotaViaAgyCli();
+  let trimmed = cli.groups;
 
-  const res = await postJson(AGY_QUOTA_URL, agyToken.accessToken, {});
-  if (res.status === 401) { agyToken = null; return false; }   // re-read the keyring next poll
-  const groups = res.json && res.json.groups;
-  if (res.status !== 200 || !Array.isArray(groups)) return false;
-
-  const trimmed = [];
-  for (const g of groups) {
-    for (const b of (g && g.buckets) || []) {
-      if (!b || !b.bucketId || !b.resetTime) continue;
-      // Protobuf JSON omits remainingFraction when it equals 0 (100% used).
-      const rem = typeof b.remainingFraction === 'number' ? b.remainingFraction : 0;
-      trimmed.push({ modelId: b.bucketId, label: b.displayName || b.bucketId, remainingFraction: rem, resetTime: b.resetTime });
+  if (!trimmed) {
+    if (!cli.unavailable) return false;
+    if (!agyToken || agyToken.expiresAt - TOKEN_SKEW_MS < Date.now()) {
+      agyToken = await readAgyToken();
     }
+    if (!agyToken || agyToken.expiresAt - TOKEN_SKEW_MS < Date.now()) return false;   // agy not refreshing it
+
+    const res = await postJson(AGY_QUOTA_URL, agyToken.accessToken, {});
+    if (res.status === 401) { agyToken = null; return false; }   // re-read the keyring next poll
+    const groups = res.json && res.json.groups;
+    if (res.status !== 200 || !Array.isArray(groups)) return false;
+
+    trimmed = normalizeQuotaGroups(groups);
   }
   if (!trimmed.length) return false;
 
@@ -570,6 +682,8 @@ module.exports = {
   readCliUsage,
   refreshAgyQuota,
   hasAntigravityCli,
+  agyUsageArgs,
+  parseAgyUsage,
   readSqliteTable,
   decodeProto,
   readStateBlobs,

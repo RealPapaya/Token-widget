@@ -6,7 +6,7 @@
 
 const TOKEN_PARTS = {
   claude: [
-    { name: '快取讀取', desc: '命中提示快取的輸入，單價為一般輸入的 10%' },
+    { name: '快取讀取', desc: '命中提示快取的輸入，單價遠低於一般輸入' },
     { name: '快取寫入', desc: '首次寫入提示快取的輸入' },
     { name: '未快取輸入', desc: '未命中提示快取的輸入' },
     { name: '輸出', desc: '模型產生的輸出，單價最高' },
@@ -17,16 +17,15 @@ const TOKEN_PARTS = {
     { name: '輸出', desc: '模型產生的輸出（含推理）' },
   ],
   antigravity: [
-    { name: '快取讀取', desc: '命中提示快取的輸入，單價為一般輸入的 10%' },
+    { name: '快取讀取', desc: '命中提示快取的輸入，單價遠低於一般輸入' },
     { name: '未快取輸入', desc: '未命中提示快取的輸入' },
     { name: '輸出', desc: '模型產生的輸出，單價最高' },
   ],
 };
 
-// Cost of one [input, cacheRead, cacheWrite, output] split at a brand model's rate.
-function claudeSplitCost(split, model, brand = 'claude') {
-  const r = rateForModel(model, brand);
-  return ((split[0] * r.input) + (split[1] * r.cacheRead) + (split[2] * (r.cacheWrite || 0)) + (split[3] * r.output)) / 1000000;
+// USD cost of one sessionUsage split (layout: claudeDailyHabits in local-usage.js).
+function claudeSplitCost(split) {
+  return split[5] + split[6] + split[7] + split[8];
 }
 
 function claudePeriodDays(daily) {
@@ -59,11 +58,14 @@ function claudePeriodSessions(daily, meta) {
       for (const [model, split] of Object.entries(models)) {
         const u = row.modelUsage[model] || (row.modelUsage[model] = {
           inputTokens: 0, cachedInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 0,
+          cost: [0, 0, 0, 0], unpricedTokens: 0,
         });
         u.inputTokens += split[0];
         u.cachedInputTokens += split[1];
         u.cacheCreationInputTokens += split[2];
         u.outputTokens += split[3];
+        u.cost.forEach((_, i) => { u.cost[i] += split[5 + i]; });
+        u.unpricedTokens += split[9];
         row.inputTokens += split[0];
         row.cachedInputTokens += split[1];
         row.cacheCreationInputTokens += split[2];
@@ -76,12 +78,12 @@ function claudePeriodSessions(daily, meta) {
   return [...rows.values()].sort((a, b) => b.totalTokens - a.totalTokens);
 }
 
-function claudeDailyBars(daily, brand = 'claude') {
+function claudeDailyBars(daily) {
   return claudePeriodDays(daily).map(({ key, day }) => ({
     key,
     tokens: day.tokens,
     cost: Object.values(day.sessionUsage || {})
-      .reduce((sum, models) => sum + Object.entries(models).reduce((s, [m, split]) => s + claudeSplitCost(split, m, brand), 0), 0),
+      .reduce((sum, models) => sum + Object.values(models).reduce((s, split) => s + claudeSplitCost(split), 0), 0),
   }));
 }
 
@@ -91,7 +93,7 @@ function codexDailyBars(sessions) {
     const key = localDateKey(new Date(sessionDateValue(s)));
     const d = days.get(key) || { key, tokens: 0, cost: 0 };
     d.tokens += Number(s.totalTokens) || 0;
-    d.cost += estimateSessionCost(s, 'codex');
+    d.cost += estimateSessionCost(s);
     days.set(key, d);
   }
   return [...days.values()];
@@ -161,7 +163,7 @@ function appendUsageRows(box, rows, brand, mode) {
     const count = isProject && s.sessionCount > 1 ? `${s.sessionCount} 個工作階段 · ` : '';
     row.innerHTML =
       `<div class="session-top"><span class="session-name">${escapeHtml(name)}</span>` +
-      `<span class="session-pct">${fmtCost(estimateSessionCost(s, brand))}</span></div>` +
+      `<span class="session-pct">${fmtCost(estimateSessionCost(s))}</span></div>` +
       `<div class="session-bar"><div style="width:${Math.min(100, Math.max(0, pct))}%"></div></div>` +
       `<div class="session-meta"><span>${escapeHtml(`${count}${fmtTokens(s.totalTokens)} Token · ${pct.toFixed(1)}%`)}</span>` +
       `<span>${s.updatedAt ? `最後 ${fmtSessionTime(s.updatedAt)}` : ''}</span></div>`;
@@ -173,7 +175,7 @@ function appendUsageRows(box, rows, brand, mode) {
 function renderUsageBrand(box, brand, sessions, bars) {
   const title = brandName(brand);
   const tokens = sessions.reduce((sum, s) => sum + (Number(s.totalTokens) || 0), 0);
-  const cost = sessions.reduce((sum, s) => sum + estimateSessionCost(s, brand), 0);
+  const cost = sessions.reduce((sum, s) => sum + estimateSessionCost(s), 0);
   const summary = sessions.length ? `${fmtCost(cost)} · ${fmtTokens(tokens)}` : '無紀錄';
   appendCollapsibleBrand(box, brand, title, summary, sessions.length > 0, (target) => {
     if (!sessions.length) {
@@ -183,7 +185,7 @@ function renderUsageBrand(box, brand, sessions, bars) {
     const activeDays = bars.filter((b) => b.tokens > 0).length || 1;
     appendStatTiles(target, [
       ['總用量', fmtTokens(tokens), 'Token'],
-      ['預估成本', fmtCost(cost), 'API 牌價估算'],
+      ['預估成本', fmtCost(cost), costNote(sessions, brand)],
       ['日均成本', fmtCost(cost / activeDays), `活躍 ${activeDays} 天`],
     ], brand);
     appendDailyChart(target, bars, brand);
@@ -196,18 +198,18 @@ function renderUsageDistribution(box) {
   appendSessionModeControls(box);
   const claudeMeta = lastClaudeLocal && lastClaudeLocal.sessions && lastClaudeLocal.sessions.sessions;
   const daily = lastClaudeLocal && lastClaudeLocal.daily;
-  if (daily) renderUsageBrand(box, 'claude', claudePeriodSessions(daily, claudeMeta), claudeDailyBars(daily, 'claude'));
+  if (daily) renderUsageBrand(box, 'claude', claudePeriodSessions(daily, claudeMeta), claudeDailyBars(daily));
   else renderUsageBrand(box, 'claude', filterSessionsByPeriod(claudeMeta || []), []);
-  const codexAll = lastCodex && lastCodex.sessions && Array.isArray(lastCodex.sessions.sessions) ? lastCodex.sessions.sessions : [];
-  const codexDaily = lastCodex && lastCodex.sessions && lastCodex.sessions.daily;
-  if (codexDaily) renderUsageBrand(box, 'codex', claudePeriodSessions(codexDaily, codexAll), claudeDailyBars(codexDaily, 'codex'));
+  const codexAll = lastCodexLocal && Array.isArray(lastCodexLocal.sessions) ? lastCodexLocal.sessions : [];
+  const codexDaily = lastCodexLocal && lastCodexLocal.daily;
+  if (codexDaily) renderUsageBrand(box, 'codex', claudePeriodSessions(codexDaily, codexAll), claudeDailyBars(codexDaily));
   else {
     const codexSessions = filterSessionsByPeriod(codexAll).sort((a, b) => b.totalTokens - a.totalTokens);
     renderUsageBrand(box, 'codex', codexSessions, codexDailyBars(codexSessions));
   }
   const agMeta = lastAntigravityLocal && lastAntigravityLocal.sessions && lastAntigravityLocal.sessions.sessions;
   const agDaily = lastAntigravityLocal && lastAntigravityLocal.daily;
-  if (agDaily) renderUsageBrand(box, 'antigravity', claudePeriodSessions(agDaily, agMeta), claudeDailyBars(agDaily, 'antigravity'));
+  if (agDaily) renderUsageBrand(box, 'antigravity', claudePeriodSessions(agDaily, agMeta), claudeDailyBars(agDaily));
   else renderUsageBrand(box, 'antigravity', filterSessionsByPeriod(agMeta || []), []);
 }
 
@@ -221,11 +223,7 @@ function tokenParts(sessions, brand) {
   for (const s of sessions) {
     for (const [m, u] of Object.entries(s.modelUsage || {})) {
       const split = [u.inputTokens, u.cachedInputTokens, u.cacheCreationInputTokens, u.outputTokens].map((v) => Number(v) || 0);
-      const r = rateForModel(m, brand);
-      const cRead = (split[1] * r.cacheRead) / 1000000;
-      const cWrite = (split[2] * (r.cacheWrite || 0)) / 1000000;
-      const cIn = (split[0] * r.input) / 1000000;
-      const cOut = (split[3] * r.output) / 1000000;
+      const [cIn, cRead, cWrite, cOut] = u.cost || [0, 0, 0, 0];
       const tList = is3Part ? [split[1] + split[2], split[0], split[3]] : [split[1], split[2], split[0], split[3]];
       const cList = is3Part ? [cRead + cWrite, cIn, cOut] : [cRead, cWrite, cIn, cOut];
       tList.forEach((v, i) => { tokens[i] += v; });
@@ -253,7 +251,7 @@ function appendTokenComposition(box, brand, sessions) {
     const hitRate = inputTotal > 0 ? (p.tokens[0] / inputTotal) * 100 : 0;
     appendStatTiles(target, [
       ['快取命中率', `${Math.round(hitRate)}%`, '佔總輸入'],
-      ['預估成本', fmtCost(costTotal), 'API 牌價估算'],
+      ['預估成本', fmtCost(costTotal), costNote(sessions, brand)],
       ['輸出', fmtTokens(p.tokens[outIdx]), costTotal ? `佔成本 ${Math.round((p.cost[outIdx] / costTotal) * 100)}%` : ''],
     ], brand);
 
@@ -299,8 +297,8 @@ function renderTokenCompositionView(box) {
   const claudeMeta = lastClaudeLocal && lastClaudeLocal.sessions && lastClaudeLocal.sessions.sessions;
   const daily = lastClaudeLocal && lastClaudeLocal.daily;
   appendTokenComposition(box, 'claude', daily ? claudePeriodSessions(daily, claudeMeta) : filterSessionsByPeriod(claudeMeta || []));
-  const codexAll = lastCodex && lastCodex.sessions && Array.isArray(lastCodex.sessions.sessions) ? lastCodex.sessions.sessions : [];
-  const codexDaily = lastCodex && lastCodex.sessions && lastCodex.sessions.daily;
+  const codexAll = lastCodexLocal && Array.isArray(lastCodexLocal.sessions) ? lastCodexLocal.sessions : [];
+  const codexDaily = lastCodexLocal && lastCodexLocal.daily;
   appendTokenComposition(box, 'codex', codexDaily ? claudePeriodSessions(codexDaily, codexAll) : filterSessionsByPeriod(codexAll));
   const agMeta = lastAntigravityLocal && lastAntigravityLocal.sessions && lastAntigravityLocal.sessions.sessions;
   const agDaily = lastAntigravityLocal && lastAntigravityLocal.daily;

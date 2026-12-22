@@ -16,7 +16,7 @@ function formatModelName(id) {
   if (s.startsWith('gpt-')) {
     return `GPT-${s.slice(4).split('-').map((w) => (/^\d/.test(w) || w === 'mini' || w === 'nano' ? w : cap(w))).join(' ')}`;
   }
-  if (s.includes('argon')) return 'Gemini 3.1 Pro';
+  if (s.includes('argon')) return 'Gemini 4 Argon';
   if (s.includes('3.8 flash')) return 'Gemini 3 Flash';
   if (s.startsWith('gemini-')) return s.split('-').map(cap).join(' ');
   let m = /^([a-z]+)-(\d+)(?:-(\d+))?(?:-(.+))?$/.exec(s);
@@ -111,7 +111,7 @@ function habitDayKeys(period) {
   return keys;
 }
 
-function sumClaudeDays(daily, period, brand = 'claude') {
+function sumClaudeDays(daily, period) {
   const wanted = habitDayKeys(period);
   const out = {
     days: 0, tokens: 0, cost: 0, subagentTokens: 0, prompts: 0, workMs: 0,
@@ -137,9 +137,7 @@ function sumClaudeDays(daily, period, brand = 'claude') {
     for (const [m, v] of Object.entries(day.models || {})) out.models[m] = (out.models[m] || 0) + v;
     for (const [t, v] of Object.entries(day.tools || {})) out.tools[t] = (out.tools[t] || 0) + v;
     for (const models of Object.values(day.sessionUsage || {})) {
-      for (const [m, split] of Object.entries(models)) {
-        out.cost += claudeSplitCost(split, m, brand);
-      }
+      for (const split of Object.values(models)) out.cost += claudeSplitCost(split);
     }
     (day.hours || []).forEach((v, i) => { out.hours[i] += v; });
     (day.contextBuckets || []).forEach((v, i) => { out.contextBuckets[i] += v; });
@@ -285,7 +283,7 @@ function appendHabitTools(box, s, brand = 'claude') {
 // Returns false when there is nothing to show for the period, so the caller
 // can print its empty-state text.
 function renderClaudeHabits(box, daily, brand = 'claude') {
-  const s = sumClaudeDays(daily, currentUsagePeriod(), brand);
+  const s = sumClaudeDays(daily, currentUsagePeriod());
   if (!s.tokens && !s.prompts) return false;
   appendHabitTiles(box, s, brand);
   appendHabitModels(box, s, brand);

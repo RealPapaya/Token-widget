@@ -1,7 +1,7 @@
 'use strict';
 const {
   app, BrowserWindow, Tray, Menu, ipcMain, nativeImage,
-  powerMonitor, Notification, screen,
+  powerMonitor, Notification, screen, net, session,
 } = require('electron');
 const fs = require('fs');
 const os = require('os');
@@ -10,14 +10,14 @@ const { execFileSync } = require('child_process');
 const { Worker } = require('worker_threads');
 const antigravity = require('./antigravity');
 const { createUsageHistory } = require('./usage-history');
+const { CODEX_HOME } = require('./provider-paths');
+const { hasClaudeLogin, readPlan, fetchClaudeUsage } = require('./claude-usage');
+const { fetchCodexUsage, codexUsageFromSnapshot } = require('./codex-usage');
+const { createRequest } = require('./net-request');
 
-const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
-const CRED_PATH = path.join(os.homedir(), '.claude', '.credentials.json');
-const CODEX_SESSIONS_DIR = path.join(os.homedir(), '.codex', 'sessions');
+const CODEX_SESSIONS_DIR = path.join(CODEX_HOME, 'sessions');
 const ANTHROPIC_STATUS_URL = 'https://status.claude.com/api/v2/status.json';
 const STATUS_CHECK_MIN_INTERVAL_MS = 5 * 60 * 1000;
-const CODEX_AUTH_PATH = path.join(os.homedir(), '.codex', 'auth.json');
-const CODEX_USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage';
 const WIDTH_EXPANDED = 340;
 const WIDTH_COLLAPSED = 240;
 const APP_DISPLAY_NAME = 'usage widget';
@@ -124,62 +124,13 @@ function saveUsageCache(result) {
   } catch {}
 }
 
-// ---------- usage fetching ----------
-function readAccessToken() {
-  const raw = JSON.parse(fs.readFileSync(CRED_PATH, 'utf8'));
-  const oauth = raw.claudeAiOauth || raw;
-  return {
-    token: oauth.accessToken,
-    expiresAt: oauth.expiresAt || 0,
-    subscriptionType: oauth.subscriptionType || null,
-    rateLimitTier: oauth.rateLimitTier || null,
-  };
-}
-
-// Plan / seat info straight from the OAuth credentials, so the label is right
-// even when the usage cache predates a plan change. Never includes the token.
-function readPlan() {
-  try {
-    const cred = readAccessToken();
-    if (!cred.subscriptionType) return null;
-    return { subscriptionType: cred.subscriptionType, rateLimitTier: cred.rateLimitTier };
-  } catch { return null; }
-}
-
-async function fetchUsage() {
-  let cred;
-  try {
-    cred = readAccessToken();
-  } catch (e) {
-    return { ok: false, error: 'no-credentials' };
-  }
-  if (!cred.token) return { ok: false, error: 'no-credentials' };
-  try {
-    const res = await fetch(USAGE_URL, {
-      headers: {
-        Authorization: `Bearer ${cred.token}`,
-        'anthropic-beta': 'oauth-2025-04-20',
-        'Content-Type': 'application/json',
-      },
-      signal: AbortSignal.timeout(20000),
-    });
-    if (res.status === 401 || res.status === 403) {
-      return { ok: false, error: 'auth', tokenExpired: cred.expiresAt < Date.now() };
-    }
-    if (!res.ok) return { ok: false, error: `http-${res.status}` };
-    const data = await res.json();
-    return { ok: true, data, fetchedAt: Date.now(), subscriptionType: cred.subscriptionType };
-  } catch (e) {
-    return { ok: false, error: 'network' };
-  }
-}
-
 // ---------- local usage scanning (worker thread) ----------
 // Scanning ~/.claude/projects and ~/.codex/sessions parses hundreds of large
 // JSONL files. Doing that synchronously on the main process blocks window
 // painting (the refresh spinner appears frozen on machines with big session
 // histories), so the scan runs in a worker_thread and is awaited instead.
 const LOCAL_USAGE_MODULE = path.join(__dirname, 'local-usage.js');
+const SCAN_TIMEOUT_MS = 5 * 60 * 1000; // the first scan of a multi-GB history takes about a minute
 let scanWorker = null;
 let scanSeq = 0;
 let scanInFlight = null;
@@ -198,7 +149,9 @@ function failPendingScans() {
 
 function ensureScanWorker() {
   if (scanWorker) return scanWorker;
-  scanWorker = new Worker(LOCAL_USAGE_MODULE);
+  scanWorker = new Worker(LOCAL_USAGE_MODULE, {
+    workerData: { cacheFile: path.join(app.getPath('userData'), 'transcript-cache.json.gz') },
+  });
   scanWorker.on('message', (msg) => {
     const resolve = msg && scanPending.get(msg.id);
     if (resolve) {
@@ -218,7 +171,7 @@ function ensureScanWorker() {
   return scanWorker;
 }
 
-// Resolves with { claudeLocal, codexSessions, codexSnap } or null on failure.
+// Resolves with { claudeLocal, codexSessions, codexSnap, antigravityLocal } or null on failure.
 // Concurrent callers share one in-flight scan.
 function scanLocalUsage() {
   if (scanInFlight) return scanInFlight;
@@ -237,7 +190,7 @@ function scanLocalUsage() {
         scanPending.delete(id);
         resolve(null);
       }
-    }, 30000);
+    }, SCAN_TIMEOUT_MS);
   }).finally(() => { scanInFlight = null; });
   return scanInFlight;
 }
@@ -254,7 +207,7 @@ async function fetchServiceStatus() {
   if (now - lastStatusCheckAt < STATUS_CHECK_MIN_INTERVAL_MS) return lastServiceStatus;
   lastStatusCheckAt = now;
   try {
-    const res = await fetch(ANTHROPIC_STATUS_URL, { signal: AbortSignal.timeout(10000) });
+    const res = await request(ANTHROPIC_STATUS_URL, { signal: AbortSignal.timeout(10000) });
     if (!res.ok) return lastServiceStatus;
     const data = await res.json();
     const status = data && data.status;
@@ -267,101 +220,12 @@ async function fetchServiceStatus() {
   return lastServiceStatus;
 }
 
-function codexUsageFromRateLimits(rl, updatedAt, sessions) {
-  const nowSec = Date.now() / 1000;
-  // A snapshot is only rewritten when Codex is actually used, so after a window
-  // rolls over the newest snapshot still shows the pre-reset percentage. If its
-  // resets_at is already in the past, the window has reset: usage is 0 now and
-  // the next reset is one window length later. Advance until it's in the future
-  // so a manual refresh reflects the reset even without new Codex activity.
-  const mk = (w) => {
-    if (!w || typeof w.used_percent !== 'number') return null;
-    let pct = w.used_percent;
-    let resetsSec = w.resets_at || null;
-    if (resetsSec && resetsSec <= nowSec) {
-      pct = 0;
-      if (w.window_minutes > 0) {
-        const span = w.window_minutes * 60;
-        while (resetsSec <= nowSec) resetsSec += span;
-      } else {
-        resetsSec = null;
-      }
-    }
-    return { pct, resetsAt: resetsSec ? new Date(resetsSec * 1000).toISOString() : null };
-  };
-  // Codex reports windows in `primary`/`secondary`, but which is which is not
-  // fixed: as of 2026-07 Codex temporarily dropped the 5h window, leaving only
-  // the weekly window (window_minutes 10080) in `primary`. Classify by window
-  // length instead of slot position so a lone weekly window is never mislabeled
-  // as the 5-hour gauge. window_minutes ≈ 300 → 5h; ≈ 10080 → weekly.
-  let five = null;
-  let week = null;
-  for (const w of [rl.primary, rl.secondary]) {
-    if (!w || typeof w.used_percent !== 'number') continue;
-    const g = mk(w);
-    if (!g) continue;
-    const wm = w.window_minutes || 0;
-    if (wm > 0 && wm <= 1440) { if (!five) five = g; } // ≤ 1 day → short (5h) window
-    else if (!week) week = g;                          // weekly (or unknown long window)
-  }
-  if (!five && !week) return null;
-  return {
-    fiveHour: five,
-    sevenDay: week,
-    planType: rl.plan_type || null,
-    updatedAt: updatedAt || null,
-    sessions: sessions || null,
-  };
-}
-
-// Build Codex usage from the worker's offline snapshot (rollout files).
-function codexUsageFromScan(local) {
-  const snap = local && local.codexSnap;
-  if (!snap) return null;
-  return codexUsageFromRateLimits(snap.rl, snap.ts, local.codexSessions);
-}
-
-async function fetchCodexUsage(local) {
-  const fallback = () => codexUsageFromScan(local);
-  let auth;
-  try { auth = JSON.parse(fs.readFileSync(CODEX_AUTH_PATH, 'utf8')); } catch { return fallback(); }
-  const token = auth && auth.tokens && auth.tokens.access_token;
-  const accountId = auth && auth.tokens && auth.tokens.account_id;
-  if (!token || !accountId || auth.auth_mode !== 'chatgpt') return fallback();
-  try {
-    const res = await fetch(CODEX_USAGE_URL, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'ChatGPT-Account-Id': accountId,
-      },
-      signal: AbortSignal.timeout(20000),
-    });
-    if (!res.ok) return fallback();
-    const data = await res.json();
-    const rateLimit = data && data.rate_limit;
-    if (!rateLimit) return fallback();
-    const mapWindow = (w) => w && ({
-      used_percent: w.used_percent,
-      window_minutes: w.limit_window_seconds / 60,
-      resets_at: w.reset_at || (w.reset_after_seconds
-        ? Math.floor(Date.now() / 1000) + w.reset_after_seconds
-        : null),
-    });
-    return codexUsageFromRateLimits({
-      primary: mapWindow(rateLimit.primary_window),
-      secondary: mapWindow(rateLimit.secondary_window),
-      plan_type: data.plan_type || null,
-    }, Date.now(), local ? local.codexSessions : null);
-  } catch {
-    return fallback();
-  }
-}
-
 function codexGauges(codex) {
   if (!codex) return [];
   const out = [];
   if (codex.fiveHour) out.push({ key: 'codex_five_hour', utilization: codex.fiveHour.pct, resetsAt: codex.fiveHour.resetsAt });
   if (codex.sevenDay) out.push({ key: 'codex_seven_day', utilization: codex.sevenDay.pct, resetsAt: codex.sevenDay.resetsAt });
+  if (codex.monthly) out.push({ key: 'codex_monthly', utilization: codex.monthly.pct, resetsAt: codex.monthly.resetsAt });
   return out;
 }
 
@@ -383,6 +247,7 @@ function antigravityGauges(ag) {
   if (!ag || !Array.isArray(ag.models)) return [];
   return ag.models.map((m) => ({
     key: `antigravity_${m.id}`,
+    label: m.label,
     utilization: m.pct,
     resetsAt: m.resetsAt,
   }));
@@ -398,13 +263,24 @@ function pollNow() {
   return pollInFlight;
 }
 
+// The transcript scan can take far longer than the usage requests, so it runs
+// beside them: every payload carries the last finished scan, and a finished
+// scan re-sends the last poll with its fresh numbers.
+let lastLocal = null;
+let lastPoll = null; // { result, codex, ag, serviceStatus, plan }
+let request = null;
+
 async function runPoll() {
-  const [result, local] = await Promise.all([
-    fetchUsage(),
-    scanLocalUsage(),
+  scanLocalUsage().then((local) => {
+    if (!local) return;
+    lastLocal = local;
+    if (lastPoll) publishUsage();
+  });
+  const [result, codex] = await Promise.all([
+    fetchClaudeUsage({ request }),
+    fetchCodexUsage({ request }),
     settings.showAntigravity ? antigravity.refreshAgyQuota().catch(() => false) : null,
   ]);
-  const codex = await fetchCodexUsage(local);
   const ag = settings.showAntigravity ? readAntigravityUsage() : null;
   // On API failure (other than missing local credentials), check whether
   // Anthropic is having a global incident so the footer can say so.
@@ -417,17 +293,25 @@ async function runPoll() {
     saveUsageCache(result);
     if (usageHistory) usageHistory.record(result.data);
   }
+  lastPoll = { result, codex, ag, serviceStatus, plan: await readPlan() };
+  publishUsage();
+}
+
+function publishUsage() {
+  const { result, ag, serviceStatus } = lastPoll;
+  const codex = lastPoll.codex || codexUsageFromSnapshot(lastLocal && lastLocal.codexSnap);
   maybeNotify(result.ok ? result.data : null, codex, ag);
   const payload = result.ok ? { ...result } : { ...result, stale: lastUsage };
-  // Omit claudeLocal when the scan failed so the renderer keeps its last data.
-  if (local) {
-    payload.claudeLocal = local.claudeLocal;
-    payload.antigravityLocal = local.antigravityLocal;
+  // Omit the local keys until a scan has finished so the renderer keeps its last data.
+  if (lastLocal) {
+    payload.claudeLocal = lastLocal.claudeLocal;
+    payload.codexLocal = lastLocal.codexSessions;
+    payload.antigravityLocal = lastLocal.antigravityLocal;
   }
   payload.codex = codex;
   payload.antigravity = ag;
   payload.serviceStatus = serviceStatus;
-  payload.plan = readPlan();
+  payload.plan = lastPoll.plan;
   if (usageHistory) payload.history = usageHistory.get();
   if (win && !win.isDestroyed()) win.webContents.send('usage', payload);
   updateTrayTooltip(result.ok ? result.data : (lastUsage && lastUsage.data), codex, ag);
@@ -458,12 +342,12 @@ function startPolling() {
 // cheap: no session breakdowns here. `claudeLocal` is omitted rather than left
 // empty (the renderer only overwrites it when the key is present), and the
 // `pollNow()` that runs right after this fills both in.
-function cachedUsagePayload() {
+async function cachedUsagePayload() {
   if (!lastUsage || !lastUsage.data) return null;
   // claudeLocal / codex are intentionally omitted: the renderer only updates
   // them when the keys are present, and the pollNow() that immediately follows
   // supplies them from the async worker scan without blocking first paint.
-  return { ...lastUsage, cached: true, plan: readPlan(), history: usageHistory ? usageHistory.get() : undefined };
+  return { ...lastUsage, cached: true, plan: await readPlan(), history: usageHistory ? usageHistory.get() : undefined };
 }
 function showWindowAfterInitialPaint(createdWindow) {
   setTimeout(() => {
@@ -491,6 +375,22 @@ function extractGauges(data) {
   return out;
 }
 
+function gaugeBrand(key) {
+  if (key.startsWith('codex_')) return 'Codex';
+  return key.startsWith('antigravity_') ? 'Antigravity' : 'Claude';
+}
+
+const CODEX_GAUGE_NAMES = { codex_five_hour: '5 小時', codex_seven_day: '7 天', codex_monthly: '每月' };
+function gaugeName(g) {
+  if (g.label) return g.label;
+  if (CODEX_GAUGE_NAMES[g.key]) return CODEX_GAUGE_NAMES[g.key];
+  if (g.key === 'five_hour') return '5 小時';
+  if (g.key === 'extra_usage') return '加購用量';
+  const name = g.key.replace(/^seven_day_?/, '').replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+  if (!g.key.startsWith('seven_day')) return name;
+  return name ? `7 天 · ${name}` : '7 天';
+}
+
 function severityOf(pct) {
   if (pct >= 95) return 'crit';
   if (pct >= 80) return 'warn';
@@ -509,11 +409,9 @@ function maybeNotify(data, codex, ag) {
     const prev = lastSeverity[g.key] || 'normal';
     const rank = { normal: 0, warn: 1, crit: 2 };
     if (rank[sev] > rank[prev] && Notification.isSupported()) {
-      const brand = g.key.startsWith('codex_') ? 'Codex'
-        : g.key.startsWith('antigravity_') ? 'Antigravity' : 'Claude';
       new Notification({
-        title: `${brand} 用量警示`,
-        body: `${g.key} 已使用 ${g.utilization.toFixed(1)}%${sev === 'crit' ? '，即將達到上限！' : ''}`,
+        title: `${gaugeBrand(g.key)} 用量警示`,
+        body: `${gaugeName(g)} 已使用 ${g.utilization.toFixed(1)}%${sev === 'crit' ? '，即將達到上限！' : ''}`,
         icon: trayIconPath(),
       }).show();
     }
@@ -664,12 +562,13 @@ function createWindow() {
     saveSettings();
   });
 
-  win.webContents.on('did-finish-load', () => {
+  win.webContents.on('did-finish-load', async () => {
     win.webContents.send('init', { collapsed: settings.collapsed });
     win.webContents.send('settings', publicSettings());
-    const cached = cachedUsagePayload();
-    if (cached) win.webContents.send('usage', cached);
     showWindowAfterInitialPaint(createdWindow);
+    const cached = await cachedUsagePayload();
+    if (createdWindow.isDestroyed()) return;
+    if (cached && !lastPoll) createdWindow.webContents.send('usage', cached);
     pollNow();
   });
 
@@ -778,7 +677,7 @@ function antigravityAvailable() {
 }
 function detectAvailability() {
   return {
-    claudeAvailable: fs.existsSync(CRED_PATH),
+    claudeAvailable: hasClaudeLogin(),
     codexAvailable: hasCodexSessions(),
     antigravityAvailable: antigravityAvailable(),
   };
@@ -957,7 +856,7 @@ function updateTrayTooltip(data, codex, ag) {
   const visible = gauges.filter((g) => isGaugeVisible(g.key));
   if (!visible.length) { tray.setToolTip(APP_DISPLAY_NAME); return; }
   const top = visible.reduce((a, b) => (b.utilization > a.utilization ? b : a));
-  tray.setToolTip(`${APP_DISPLAY_NAME} - 最高用量 ${top.utilization.toFixed(1)}% (${top.key})`);
+  tray.setToolTip(`${APP_DISPLAY_NAME} - 最高用量 ${top.utilization.toFixed(1)}%（${gaugeBrand(top.key)} ${gaugeName(top)}）`);
 }
 
 function configureMacApp() {
@@ -1014,6 +913,7 @@ function setRunLoginItem(exePath, openAtLogin) {
 }
 
 function applyLoginItem() {
+  if (isSmokeTest) return;
   if (isMac) {
     if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: settings.openAtLogin });
     return;
@@ -1135,6 +1035,7 @@ if (!gotLock) {
     configureMacApp();
     loadSettings();
     loadUsageCache();
+    request = createRequest({ net, session: session.defaultSession });
     usageHistory = createUsageHistory(path.join(app.getPath('userData'), 'usage-history.json'));
     createWindow();
     createTray();

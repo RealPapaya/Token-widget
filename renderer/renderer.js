@@ -76,7 +76,8 @@ function isSpecialCategoryKey(key) {
 
 function labelForGauge(key) {
   const normalized = normalizeGaugeKey(key);
-  return LABELS[key] || LABELS[normalized] || prettifyKey(key);
+  const model = /^seven_day_(.+)$/.exec(normalized);
+  return LABELS[key] || LABELS[normalized] || (model ? `本週 · ${prettifyKey(model[1])}` : prettifyKey(key));
 }
 
 // A rolling 7-day window never resets more than 7 days out. When it does, the
@@ -251,6 +252,7 @@ function normalize(data) {
 let currentGauges = [];
 let lastFetchedAt = null;
 let lastError = null;
+let lastRetryAt = null;
 let collapsed = false;
 let showClaude = true;
 let showAmberLadder = false;
@@ -276,6 +278,7 @@ let lastClaudeLocal = null;
 let lastHistory = null; // { five_hour: [{ pct, endedAt }], seven_day: [...] } from main's usage-history.js
 let lastPlan = null;   // { subscriptionType, rateLimitTier } from local OAuth credentials
 let lastCodex = null;  // latest Codex snapshot from main
+let lastCodexLocal = null;
 let lastAntigravity = null; // latest Antigravity CLI snapshot from main
 let lastAntigravityLocal = null;
 let lastServiceStatus = null; // Anthropic status page snapshot (only set when the API errored)
@@ -296,10 +299,12 @@ function codexGauges(codex) {
       oneTime: false,
       dollars: null,
       brand: 'codex',
+      subtext: codex.live ? '' : `離線快照 ${fmtStaleAge(codex.updatedAt)}`,
     });
   };
   add(codex.fiveHour, '目前 Session（5 小時）', 'codex_five_hour');
   add(codex.sevenDay, '本週用量', 'codex_seven_day');
+  add(codex.monthly, '每月用量', 'codex_monthly');
   return out;
 }
 
@@ -622,18 +627,6 @@ const USAGE_PERIODS = [
   { key: 'all', label: '全部', days: null, icon: 'M4 6h16M4 12h16M4 18h16' },
 ];
 
-const CLAUDE_RATES_PER_MTOK = {
-  sonnet: { input: 2, cacheRead: 0.2, cacheWrite: 2.5, output: 10, label: 'Claude Sonnet 5 估' },
-  opus: { input: 5, cacheRead: 0.5, cacheWrite: 6.25, output: 25, label: 'Claude Opus 4.8 估' },
-  haiku: { input: 1, cacheRead: 0.1, cacheWrite: 1.25, output: 5, label: 'Claude Haiku 4.5 估' },
-  fallback: { input: 2, cacheRead: 0.2, cacheWrite: 2.5, output: 10, label: 'Claude Sonnet 5 估' },
-};
-const CODEX_RATE_PER_MTOK = { input: 1.75, cacheRead: 0.175, output: 14, label: 'Codex gpt-5.3-codex 估' };
-const GEMINI_RATES_PER_MTOK = {
-  pro: { input: 2, cacheRead: 0.2, cacheWrite: 0, output: 12, label: 'Gemini 3.1 Pro 估' },
-  flash: { input: 0.5, cacheRead: 0.05, cacheWrite: 0, output: 3, label: 'Gemini 3 Flash 估' },
-};
-
 function currentUsagePeriod() {
   return USAGE_PERIODS.find((p) => p.key === usagePeriodKey) || USAGE_PERIODS[1];
 }
@@ -669,67 +662,33 @@ function cacheInputDenominator(input, cached, cacheWrite, total) {
   return Math.max(cacheTokens, Number(total) || 0);
 }
 
-function rateForClaudeModel(model) {
-  model = String(model || '').toLowerCase();
-  if (model.includes('opus')) return CLAUDE_RATES_PER_MTOK.opus;
-  if (model.includes('haiku')) return CLAUDE_RATES_PER_MTOK.haiku;
-  if (model.includes('sonnet')) return CLAUDE_RATES_PER_MTOK.sonnet;
-  return CLAUDE_RATES_PER_MTOK.fallback;
+function costOf(usage) {
+  return ((usage && usage.cost) || []).reduce((sum, v) => sum + v, 0);
 }
 
-function rateForModel(model, brand = 'claude') {
-  if (brand === 'codex') return CODEX_RATE_PER_MTOK;
-  const m = String(model || '').toLowerCase();
-  if (brand === 'antigravity') {
-    if (m.includes('opus') || m.includes('sonnet') || m.includes('haiku') || m.includes('claude')) {
-      return rateForClaudeModel(m);
-    }
-    if (m.includes('flash')) return GEMINI_RATES_PER_MTOK.flash;
-    return GEMINI_RATES_PER_MTOK.pro;
-  }
-  return rateForClaudeModel(m);
-}
-
-function rateForClaudeSession(session) {
-  return rateForClaudeModel(session && session.model);
-}
-
-function claudeCostAtRate(u, rate) {
-  return (((Number(u.inputTokens) || 0) * rate.input) + ((Number(u.cachedInputTokens) || 0) * rate.cacheRead) +
-    ((Number(u.cacheCreationInputTokens) || 0) * (rate.cacheWrite || 0)) + ((Number(u.outputTokens) || 0) * rate.output)) / 1000000;
-}
-
-function estimateSessionCost(session, brand) {
+// Costs are priced per request in the scanner (pricing.js); this only adds them up.
+function estimateSessionCost(session) {
   if (typeof session.costUsd === 'number' && Number.isFinite(session.costUsd)) return session.costUsd;
-  if (session.modelUsage) {
-    return Object.entries(session.modelUsage).reduce((sum, [m, u]) => sum + claudeCostAtRate(u, rateForModel(m, brand)), 0);
-  }
-  return claudeCostAtRate(session, rateForModel(session && session.model, brand));
+  return Object.values(session.modelUsage || {}).reduce((sum, u) => sum + costOf(u), 0);
 }
 
-function estimateSessionsCost(sessions, brand) {
-  return sessions.reduce((sum, s) => sum + estimateSessionCost(s, brand), 0);
+function estimateSessionsCost(sessions) {
+  return sessions.reduce((sum, s) => sum + estimateSessionCost(s), 0);
 }
 
-function costRateLabel(sessions, brand) {
-  if (sessions.some((s) => typeof s.costUsd === 'number' && Number.isFinite(s.costUsd))) {
-    return brand === 'codex' ? CODEX_RATE_PER_MTOK.label : `${brandName(brand)} 依工作階段加總估`;
-  }
-  if (brand === 'codex') return CODEX_RATE_PER_MTOK.label;
-  const labels = new Set(sessions.flatMap((s) => (s.modelUsage
-    ? Object.keys(s.modelUsage).map((m) => rateForModel(m, brand).label)
-    : [rateForModel(s && s.model, brand).label])));
-  if (!labels.size) return rateForModel('', brand).label;
-  return labels.size === 1 ? [...labels][0] : `${brandName(brand)} 混合模型估`;
+function costNote(sessions, brand) {
+  const unpriced = sessions.some((s) => Object.values(s.modelUsage || {}).some((u) => u.unpricedTokens > 0));
+  if (unpriced) return '部分型號無牌價，未計入';
+  return brand === 'antigravity' ? '以相近牌價估算' : 'API 牌價估算';
 }
 
 function renderCostSummary(box, sessions, total, brand) {
   const row = document.createElement('div');
   row.className = `usage-cost brand-${brand}`;
-  const cost = estimateSessionsCost(sessions, brand);
+  const cost = estimateSessionsCost(sessions);
   row.innerHTML =
     `<span><strong>${fmtCost(cost)}</strong><em>預估</em></span>` +
-    `<span>${fmtTokens(total)} Token · ${escapeHtml(costRateLabel(sessions, brand))}</span>`;
+    `<span>${fmtTokens(total)} Token · ${escapeHtml(costNote(sessions, brand))}</span>`;
   box.appendChild(row);
 }
 function fmtSessionTime(iso) {
@@ -919,7 +878,7 @@ function aggregateProjectSessions(sessions, brand) {
     row.outputTokens += Number(s.outputTokens) || 0;
     row.reasoningOutputTokens += Number(s.reasoningOutputTokens) || 0;
     row.totalTokens += Number(s.totalTokens) || 0;
-    row.costUsd += estimateSessionCost(s, brand);
+    row.costUsd += estimateSessionCost(s);
     row.sessionCount += 1;
     if (!row.startedAt || sessionDateValue(s) < sessionDateValue(row)) row.startedAt = s.startedAt || row.startedAt;
     if (sessionDateValue(s) >= sessionDateValue(row)) {
@@ -1089,7 +1048,7 @@ function collectUsagePatternHabits(sessions, brand) {
   const total = sessionTotal(sessions, 'totalTokens');
   const workflowHits = sessionTotal(sessions, 'workflowSubagentHits');
   const subagentHits = sessionTotal(sessions, 'subagentHits');
-  const expensive = sessions.filter((s) => estimateSessionCost(s, brand) >= 1);
+  const expensive = sessions.filter((s) => estimateSessionCost(s) >= 1);
   const modelRows = new Map();
   for (const s of sessions) {
     const model = String(s.model || '').trim();
@@ -1134,7 +1093,7 @@ function collectUsagePatternHabits(sessions, brand) {
   if (expensive.length) habits.push({
     brand,
     label: '預估超過 $1 的工作階段',
-    pct: pctFromTokenSum(sessions, (s) => estimateSessionCost(s, brand) >= 1, total),
+    pct: pctFromTokenSum(sessions, (s) => estimateSessionCost(s) >= 1, total),
     kind: '成本',
     detail: `${expensive.length} / ${sessions.length} 個工作階段`,
   });
@@ -1186,7 +1145,7 @@ function renderInsightRows(box, habits, brand, emptyText, sessions = []) {
 function renderDailyBrandHabits(box, brand, localData, emptyText) {
   const daily = localData && localData.daily;
   if (daily) {
-    const s = sumClaudeDays(daily, currentUsagePeriod(), brand);
+    const s = sumClaudeDays(daily, currentUsagePeriod());
     const hasData = Boolean(s.tokens || s.prompts);
     const summary = hasData ? `${s.sessions.size} 工作階段 · ${fmtTokens(s.tokens)}` : '無紀錄';
     appendCollapsibleBrand(box, brand, brandName(brand), summary, hasData, (target) => {
@@ -1206,7 +1165,7 @@ function renderHabitSections(box) {
     return;
   }
   renderDailyBrandHabits(box, 'claude', lastClaudeLocal, '這個期間沒有 Claude 使用習慣資料。');
-  const codexSessions = lastCodex && lastCodex.sessions;
+  const codexSessions = lastCodexLocal;
   renderDailyBrandHabits(
     box,
     'codex',
@@ -1333,6 +1292,10 @@ function serviceIncidentText() {
   return s.description ? `Anthropic ${level}：${s.description}` : `Anthropic ${level}`;
 }
 
+function fmtClock(ms) {
+  return new Date(ms).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
 function renderStatus() {
   const dot = $('status-dot');
   const text = $('status-text');
@@ -1356,12 +1319,15 @@ function renderStatus() {
     dot.classList.add('err');
     const msgs = {
       'no-credentials': '找不到 Claude 憑證（~/.claude/.credentials.json）',
-      auth: 'Token 已過期 — 請開啟 Claude Code 讓它自動更新',
+      auth: '登入憑證已過期，開啟 Claude Code 後會自動更新',
+      relogin: 'Claude 登入已失效，請在 Claude Code 執行 /login',
+      scope: 'Claude 登入缺少用量權限，請在 Claude Code 重新 /login',
       network: '網路連線失敗，將於下次排程重試',
-      'http-429': 'Anthropic 暫時限流，稍後自動重試（Codex 不受影響）',
+      'http-429': `Anthropic 暫時限流，${lastRetryAt ? `${fmtClock(lastRetryAt)} 後` : '稍後'}自動重試`,
     };
     let msg = msgs[lastError] || `更新失敗（${lastError}）`;
     const incident = serviceIncidentText();
+    if (lastFetchedAt && currentGauges.length) msg += `（顯示 ${fmtClock(lastFetchedAt)} 的資料）`;
     if (incident) msg = `${msg}｜${incident}`;
     text.textContent = msg;
     setTooltip(text, incident ? `${incident}（詳見 status.claude.com）` : '');
@@ -1658,6 +1624,7 @@ window.widget.onUsage((payload) => {
   usingCachedUsage = payload.cached === true;
   if ('claudeLocal' in payload) lastClaudeLocal = payload.claudeLocal;
   if ('codex' in payload) lastCodex = payload.codex;
+  if ('codexLocal' in payload) lastCodexLocal = payload.codexLocal;
   if ('antigravity' in payload) lastAntigravity = payload.antigravity;
   if ('antigravityLocal' in payload) lastAntigravityLocal = payload.antigravityLocal;
   if ('serviceStatus' in payload) lastServiceStatus = payload.serviceStatus;
@@ -1671,6 +1638,12 @@ window.widget.onUsage((payload) => {
   } else {
     usingCachedUsage = false;
     lastError = payload.error;
+    // Without a Claude login the other CLIs are the whole widget, not a failure.
+    if (lastError === 'no-credentials' && (payload.codex || payload.antigravity)) {
+      lastError = null;
+      lastFetchedAt = Date.now();
+    }
+    lastRetryAt = payload.retryAt || null;
     if (payload.stale && payload.stale.data && !currentGauges.length) {
       lastData = payload.stale.data;
       currentGauges = normalize(payload.stale.data);
